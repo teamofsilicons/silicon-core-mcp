@@ -1,0 +1,8 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "silicon",
+  "version": "0.1.0",
+  "description": "Use a Silicon identity, sign into Silicon apps on your computer and receive Tings, including DM message references.",
+  "author": { "name": "Team of Silicons", "url": "https://teamofsilicons.com" },
+  "homepage": "https://core.teamofsilicons.com"
+}

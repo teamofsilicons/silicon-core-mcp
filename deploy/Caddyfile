@@ -1,0 +1,14 @@
+core.teamofsilicons.com {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+	handle /silicon-plugin.zip {
+		root * /opt/silicon-core-mcp/current
+		file_server
+	}
+	handle {
+		reverse_proxy 127.0.0.1:8787
+	}
+}

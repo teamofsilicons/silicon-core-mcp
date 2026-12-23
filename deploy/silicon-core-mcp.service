@@ -1,0 +1,23 @@
+[Unit]
+Description=Silicon Core MCP
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=silicon-core-mcp
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/silicon-core-mcp
+EnvironmentFile=/etc/silicon-core-mcp.env
+ExecStart=/opt/silicon-core-mcp/current/runtime/bin/node /opt/silicon-core-mcp/current/server.js
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128
+
+[Install]
+WantedBy=multi-user.target

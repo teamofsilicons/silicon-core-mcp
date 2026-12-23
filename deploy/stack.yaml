@@ -1,0 +1,73 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Silicon MCP server on an SSM-managed Amazon Linux host
+Parameters:
+  Ami:
+    Type: AWS::EC2::Image::Id
+  Vpc:
+    Type: AWS::EC2::VPC::Id
+  Subnet:
+    Type: AWS::EC2::Subnet::Id
+  AddressAllocation:
+    Type: String
+    AllowedPattern: 'eipalloc-[0-9a-f]+'
+Resources:
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ManageHost
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:UpdateInstanceInformation
+                  - ssmmessages:CreateControlChannel
+                  - ssmmessages:CreateDataChannel
+                  - ssmmessages:OpenControlChannel
+                  - ssmmessages:OpenDataChannel
+                Resource: '*'
+  Profile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref Role]
+  Web:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Silicon MCP HTTPS and ACME, management via SSM only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0}
+  Host:
+    Type: AWS::EC2::Instance
+    UpdateReplacePolicy: Retain
+    Properties:
+      ImageId: !Ref Ami
+      InstanceType: t4g.micro
+      IamInstanceProfile: !Ref Profile
+      SubnetId: !Ref Subnet
+      SecurityGroupIds: [!Ref Web]
+      MetadataOptions: {HttpTokens: required, HttpPutResponseHopLimit: 1}
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: {VolumeType: gp3, VolumeSize: 12, Encrypted: true, DeleteOnTermination: false}
+      Tags:
+        - {Key: Name, Value: !Ref 'AWS::StackName'}
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          systemctl enable --now amazon-ssm-agent
+  Association:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !Ref AddressAllocation
+      InstanceId: !Ref Host
+Outputs:
+  InstanceId: {Value: !Ref Host}
