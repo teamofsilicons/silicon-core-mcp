@@ -9,6 +9,8 @@ core.teamofsilicons.com {
 		file_server
 	}
 	handle {
-		reverse_proxy 127.0.0.1:8787
+		reverse_proxy 127.0.0.1:8787 {
+			header_up X-Forwarded-For {client_ip}
+		}
 	}
 }
