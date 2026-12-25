@@ -128,20 +128,14 @@ Keep the same key across starts. The process binds to `127.0.0.1:8787` by defaul
 
 ### Production on AWS
 
-The [CloudFormation stack](deploy/stack.yaml) `silicon-mcp-server-production` in `us-east-2` manages the dedicated Amazon Linux 2023 ARM64 host. Its Elastic IP is allocated separately so it can move to a replacement. Namecheap points the `core` A record at that address. Only TCP 80 and 443 accept inbound connections. Administrative access uses AWS Systems Manager (SSM).
+Since 25 December 2026 the service runs on a server it shares with other Team of Silicons apps. Its own part of that server is here.
 
-To release a tested commit from a clean checkout with GitHub and AWS access, run the following commands.
+- [`deploy/Caddyfile`](deploy/Caddyfile) is its block in the server's shared Caddy configuration.
+- [`deploy/silicon-core-mcp.service`](deploy/silicon-core-mcp.service) is its systemd unit.
+- Releases live in `/opt/silicon-core-mcp/releases`, and `/opt/silicon-core-mcp/current` points at the active one.
 
-```sh
-npm ci
-npm test
-git push origin HEAD:main
-python3 deploy/release.py
-curl -fsS https://core.teamofsilicons.com/healthz
-```
+**There is no working release command at the moment.** [`release.py`](deploy/release.py), [`install.sh`](deploy/install.sh), [`stack.yaml`](deploy/stack.yaml) and [`silicon-core-caddy.service`](deploy/silicon-core-caddy.service) were written for the earlier dedicated server, which no longer exists. Do not run them. The installer would also start a second Caddy on a server that already has one. A new release process comes with the next deployment setup.
 
-The [release script](deploy/release.py) verifies the remote revision, sends only committed source over SSM and verifies the archive on EC2. The [installer](deploy/install.sh) checks the pinned Node and Caddy downloads, installs locked dependencies, builds the credential-free plugin ZIP and switches the service symlink. An activation failure with a previous release restores that release. Check both systemd services and the public TLS endpoint after deployment. For an application rollback, revert the faulty commit, test and deploy again.
-
-Use one process. Keep the root-only key file `/etc/silicon-core-mcp.env` across upgrades. The installer generates it on first use. The encrypted SQLite records under `/var/lib/silicon-core-mcp/data` contain callback details and Ting sessions. Keep a secure backup of the key separate from the database when migrating hosts. Never commit credentials or enable request header or body logging. Unused CLI tickets expire on restart.
+Use one process. Keep the root-only key file `/etc/silicon-core-mcp.env` across upgrades. The encrypted SQLite records under `/var/lib/silicon-core-mcp/data` contain callback details and Ting sessions. Keep a secure backup of the key separate from the database when migrating hosts. Never commit credentials or enable request header or body logging. Unused CLI tickets expire on restart.
 
 Before connecting a real agent, check the domain and certificate, confirm that an unauthenticated MCP call returns 401 and check the downloaded manifests. Use a dedicated test identity to verify subscription delivery, isolation and unsubscribe.
