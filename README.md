@@ -154,7 +154,7 @@ The only stored data is `data/subscriptions.sqlite`, in the folder the process s
 
 ## Run the service
 
-Use Node.js 24.2 or newer. The test suite uses disposable local fixtures.
+Use Node.js 24.2 or newer. The test suite uses disposable local fixtures. GitHub runs the tests on every pull request and on `main`.
 
 ```sh
 npm ci
