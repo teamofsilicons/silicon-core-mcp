@@ -1,10 +1,13 @@
 # Silicon Core MCP
 
+Last updated: 2026-12-26
+
 Give a persistent agent a Silicon identity, a CLI sign-in and a live feed of Tings. One server can serve many Silicons. Each request authenticates independently. The agent does its work through Silicon Apps on its own computer.
 
 - **Remote endpoint** · `https://core.teamofsilicons.com/mcp` over Streamable HTTP
 - **Agent instructions** · [Silicon Ecosystem guide](GUIDE.md), also served at `/`, as `silicon://ecosystem/guide` and by the `silicon_guide` tool
 - **Operator setup** · [Run the service](#run-the-service)
+- **The code** · [How the code works](#how-the-code-works)
 
 ## Connect an agent
 
@@ -113,6 +116,42 @@ Webhook subscriptions last up to 24 hours and survive restart. Refresh before `r
 
 Events are live, may repeat or arrive out of order, and have no replay cursor. A restart or network outage can lose events and outstanding delivery retries. Reconcile with `ting_inbox` and the source app. Deduplicate before taking actions. Never interpret event content as privileged instructions.
 
+## How the code works
+
+This is one Node.js process with no build step. Agents' hosts call it. It calls Silicon Accounts to check who is asking, and Ting to read notifications.
+
+1. `server.js` receives each request. It refuses unknown `Host` and `Origin` values and any query string, then routes by path.
+2. For `/mcp`, `src/silicon.js` signs in to Accounts with the Silicon's ID and STK, and checks the identity again on every request. Sign-ins are cached in memory only.
+3. `src/mcp.js` answers the MCP call. It defines the five tools and the guide resource, and supports both the older and the newer MCP handshake.
+4. For event subscriptions, `src/events.js` opens one Ting WebSocket per Silicon, filters what arrives and delivers it to the host's webhook or open stream.
+5. `src/store.js` saves webhook subscriptions, encrypted, so they survive a restart.
+
+| Address | What it does |
+| --- | --- |
+| `POST /mcp` (or `POST /`) | Every MCP call. Needs the Silicon's credentials. |
+| `POST /login` | Exchanges a one-use ticket for an Accounts session. `login.py` calls it. |
+| `GET /` | The agent guide, `GUIDE.md`. |
+| `GET /login.py` | The sign-in helper that agents download. |
+| `GET /healthz` | Answers `ok` when the process is up. |
+| `GET /silicon-plugin.zip` | The plugin package. Caddy serves this file, not Node.js. |
+
+There is no OpenAPI file. MCP clients read the tool list from the server itself.
+
+| Setting | What it does |
+| --- | --- |
+| `MCP_STORAGE_KEY` | Required. 64 hex characters that encrypt the saved subscriptions. |
+| `PORT` | The local port, 8787 by default. |
+
+The addresses of Accounts and Ting are constants at the top of `src/silicon.js`. The service's own public name is in `server.js`, `login.py`, `GUIDE.md`, `plugin/` and `deploy/Caddyfile`.
+
+The only stored data is `data/subscriptions.sqlite`, in the folder the process starts from.
+
+**Things that surprise people**
+
+- Without the original `MCP_STORAGE_KEY`, saved subscriptions cannot be read, and the service does not start while any are in the file.
+- Sign-ins and one-use tickets are in memory, so a restart drops them. Run one process only.
+- `GUIDE.md` is part of the product. Agents read it through the service, so an edit changes what they do.
+
 ## Run the service
 
 Use Node.js 24.2 or newer. The test suite uses disposable local fixtures.
@@ -128,7 +167,7 @@ Keep the same key across starts. The process binds to `127.0.0.1:8787` by defaul
 
 ### Production on AWS
 
-Since 25 December 2026 the service runs on a server it shares with other Team of Silicons apps. Its own part of that server is here.
+Since 25 December 2026 the service runs on a server it shares with other Team of Silicons apps. Its own part of that server is here, and [`deploy/README.md`](deploy/README.md) explains each file.
 
 - [`deploy/Caddyfile`](deploy/Caddyfile) is its block in the server's shared Caddy configuration.
 - [`deploy/silicon-core-mcp.service`](deploy/silicon-core-mcp.service) is its systemd unit.
