@@ -3,7 +3,7 @@
   "mcpServers": {
     "silicon": {
       "type": "streamable-http",
-      "url": "https://core.teamofsilicons.com/mcp",
+      "url": "https://backend.core.teamofsilicons.com/mcp",
       "extensions": {
         "com.openai": { "auth": { "type": "api_key", "headerScheme": "bearer" } }
       }

@@ -1,0 +1,37 @@
+# What Core MCP needs from the infrastructure. deploy/pods/README.md explains it.
+name: core
+group: app
+host: backend.core.teamofsilicons.com
+also_hosts: [core.teamofsilicons.com]   # people have this name in the settings of their AI hosts
+serve: ["/nodejs/bin/node", "/app/server.js", "serve"]
+migrate: ["/nodejs/bin/node", "/app/server.js", "migrate"]
+port: 8080
+
+needs:
+  postgres: true
+  files: []
+  valkey: false
+  other: []
+
+env:
+  SILICON_ACCOUNTS_BACKEND_URL: Where Accounts answers
+  SILICON_TING_BACKEND_URL: Where Ting answers
+  DATABASE_MAX_CONNECTIONS: Database connections of one copy. Default 5
+
+secrets:
+  - DATABASE_URL
+  - MCP_STORAGE_KEY   # moves unchanged: without it no saved subscription can be read
+
+optional: [SILICON_ACCOUNTS_BACKEND_URL, SILICON_TING_BACKEND_URL, DATABASE_MAX_CONNECTIONS]
+
+calls: [accounts, ting]
+
+size: { cpu: 50m, memory: 128Mi, memory_limit: 256Mi, tmp: 16Mi }
+scale: { min: 1, max: 1, cpu_percent: 70 }
+update: stop_first       # two copies would deliver every Ting twice. deploy/pods/README.md says what is missing
+live_connections: true   # event streams, with a sign of life every 30 seconds
+max_request_mb: 1
+max_request_seconds: 60
+stop_seconds: 30         # it stops by itself within 25
+jobs: []
+data_today: sqlite

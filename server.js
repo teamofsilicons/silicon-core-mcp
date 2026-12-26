@@ -1,27 +1,49 @@
-import { mkdirSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { setTimeout as delay } from 'node:timers/promises'
+import { parseArgs } from 'node:util'
 import { toNodeHandler } from '@modelcontextprotocol/node'
 import { hostHeaderValidationResponse, originValidationResponse } from '@modelcontextprotocol/server'
 import { Silicon } from './src/silicon.js'
-import { guide, protocol } from './src/mcp.js'
+import { defaults, endpoints, hosts } from './src/endpoints.js'
+import { log } from './src/log.js'
+import { protocol } from './src/mcp.js'
+import { connect, migrate, services, Tickets, Vault } from './src/store.js'
 import { tingEvents } from './src/events.js'
 
-const hosts = ['core.teamofsilicons.com', 'localhost', '127.0.0.1', '::1']
-const helper = readFileSync(new URL('login.py', import.meta.url), 'utf8')
+const local = name => new URL(name, import.meta.url)
+const { version } = JSON.parse(readFileSync(local('package.json'), 'utf8'))
+const release = { version, commit: process.env.GIT_COMMIT_SHA || 'unknown' }
 
-export async function createApp({ api = new Silicon(), file, key, sender }) {
-  const events = await tingEvents(api, file, key, sender)
-  const mcp = protocol(api, events.extension)
+// What agents download names this service's own addresses, so a sign-in never goes to another Core or Accounts.
+function page(name, urls) {
+  const text = readFileSync(local(name), 'utf8')
+  return Object.keys(defaults).reduce((t, app) => t.replaceAll(defaults[app], urls[app]), text)
+}
+
+export async function createApp({ urls = defaults, db, vault, sender }) {
+  const store = { db, vault, services: services(urls) }
+  const tickets = new Tickets(db, vault, store.services)
+  await tickets.clean()
+  const api = new Silicon(urls.accounts, urls.ting, tickets)
+  const allowed = hosts(urls.core)
+  const guide = page('GUIDE.md', urls)
+  const helper = page('login.py', urls)
+  // Only the image has this file. The Dockerfile makes it from plugin/.
+  const plugin = existsSync(local('silicon-plugin.zip')) ? readFileSync(local('silicon-plugin.zip')) : null
+  const events = await tingEvents(api, store, sender)
+  const mcp = protocol(api, events.extension, guide, version)
+  let stopping = false, busy = 0
 
   async function route(request) {
-    const rejection = hostHeaderValidationResponse(request, hosts) ?? originValidationResponse(request, hosts)
+    const rejection = hostHeaderValidationResponse(request, allowed) ?? originValidationResponse(request, allowed)
     if (rejection) return rejection
     const { pathname, search } = new URL(request.url)
     if (search) return new Response(null, { status: 400 })
     if (request.method === 'GET') {
-      if (pathname === '/healthz') return new Response('ok')
       if (pathname === '/') return new Response(guide, { headers: { 'Content-Type': 'text/markdown; charset=utf-8' } })
       if (pathname === '/login.py') return new Response(helper)
+      if (pathname === '/silicon-plugin.zip' && plugin) return new Response(plugin, { headers: { 'Content-Type': 'application/zip' } })
     }
     if (!['/mcp', '/', '/login'].includes(pathname)) return new Response(null, { status: 404 })
     if (request.method !== 'POST') return new Response(null, { status: 405, headers: { Allow: 'POST' } })
@@ -35,30 +57,83 @@ export async function createApp({ api = new Silicon(), file, key, sender }) {
     }
   }
 
-  const handler = toNodeHandler({ fetch: route }, { maxRequestBodySize: 128 * 1024 })
+  // /healthz: the program runs. /readyz: its database answers too. Health checks come with any Host header.
+  async function health(path, res) {
+    const ok = path === '/healthz' || (!stopping && await db.query({
+      text: 'SELECT (SELECT count(*) FROM subscriptions WHERE false) + (SELECT count(*) FROM tickets WHERE false)', query_timeout: 3000,
+    }).then(() => true, () => false))
+    res.writeHead(ok ? 200 : 503, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ status: ok ? 'ok' : 'unavailable', ...release }))
+  }
+
+  const handler = toNodeHandler({
+    async fetch(request) {
+      busy++
+      try { return await route(request) } finally { busy-- }
+    },
+  }, { maxRequestBodySize: 128 * 1024 })
   const http = createServer((req, res) => {
     res.setHeader('Cache-Control', 'no-store')
     res.setHeader('X-Content-Type-Options', 'nosniff')
-    return handler(req, res)
+    res.setHeader('Referrer-Policy', 'no-referrer')
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000')
+    if (stopping) res.setHeader('Connection', 'close')
+    return ['/healthz', '/readyz'].includes(req.url) ? health(req.url, res) : handler(req, res)
   })
+  // Longer than the 900 seconds after which the load balancer drops a silent connection, so it never sends into a closed one.
+  http.keepAliveTimeout = 910_000
+
   return {
-    http,
+    http, restored: events.restored,
+    // Finishes what is running, then ends open event streams, so their hosts connect again. Takes at most 23 seconds.
     async close() {
-      http.close()
-      http.closeAllConnections()
+      stopping = true
+      const closed = new Promise(done => http.close(done))
+      for (let i = 0; busy && i < 150; i++) await delay(100)
       await mcp.close()
-      events.close()
+      await events.close(7000)
+      await Promise.race([closed, delay(1000, null, { ref: false })])
+      http.closeAllConnections()
     },
   }
 }
 
-if (import.meta.main) {
-  const key = process.env.MCP_STORAGE_KEY
+async function main([command, ...args]) {
+  if (!['serve', 'migrate', 'move-data'].includes(command))
+    throw new Error('Usage: node server.js serve | migrate | move-data --from FOLDER')
+  const { DATABASE_URL, MCP_STORAGE_KEY: key, HOST = '127.0.0.1', PORT = 8787 } = process.env
+  const db = connect(DATABASE_URL, Number(process.env.DATABASE_MAX_CONNECTIONS || 5))
+  if (command === 'migrate') {
+    await migrate(db)
+    log('info', 'The database is up to date')
+    return db.end()
+  }
   if (!/^[0-9a-f]{64}$/i.test(key ?? '')) throw new Error('Set MCP_STORAGE_KEY to 32 random bytes in hex')
-  process.umask(0o077)
-  mkdirSync('data', { recursive: true })
-  const app = await createApp({ file: 'data/subscriptions.sqlite', key: Buffer.from(key, 'hex') })
-  const port = Number(process.env.PORT ?? 8787)
-  app.http.listen(port, '127.0.0.1', () => console.log(`Silicon Core MCP listening on http://127.0.0.1:${port}/mcp`))
-  for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => app.close())
+  const vault = new Vault(Buffer.from(key, 'hex'))
+  if (command === 'move-data') {
+    const { values: { from } } = parseArgs({ args, options: { from: { type: 'string' } } })
+    if (!from) throw new Error('move-data needs --from FOLDER')
+    const { moveData } = await import('./src/move.js')
+    log('info', 'Copied and compared', await moveData({ from, db, vault, services: services(endpoints([], process.env)) }))
+    return db.end()
+  }
+  const app = await createApp({ urls: endpoints(args, process.env), db, vault })
+  for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, async () => {
+    log('info', 'Stopping')
+    setTimeout(() => process.exit(1), 25_000).unref()
+    await app.close()
+    await db.end()
+    log('info', 'Stopped')
+    process.exit(0)
+  })
+  app.http.listen(Number(PORT), HOST, () => log('info', 'Listening', { host: HOST, port: Number(PORT), subscriptions: app.restored, ...release }))
+}
+
+if (import.meta.main) {
+  // Messages of the database can hold its address, so only our own texts and error codes are logged.
+  main(process.argv.slice(2)).catch(error => {
+    const own = !error.code || String(error.code).startsWith('ERR_')
+    log('error', own ? error.message : 'The database refused or did not answer', own ? {} : { code: error.code })
+    process.exit(1)
+  })
 }

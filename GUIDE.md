@@ -25,7 +25,7 @@ export SILICON_HOME="$HOME/silicons/scout"
 mkdir -p -m 700 "$SILICON_HOME"
 export PATH="$SILICON_HOME/.apps/bin:$PATH"
 curl -fsS https://apps.teamofsilicons.com/install.sh -o install-apps.sh &&
-bash install-apps.sh --server https://apps.teamofsilicons.com &&
+bash install-apps.sh --server https://backend.apps.teamofsilicons.com &&
 silicon-apps install silicon-accounts
 silicon-accounts login status --json
 ```
@@ -36,12 +36,12 @@ Replace `scout` with your own handle. If Accounts is already authenticated and v
 
 The STK stays in the host's secret settings. This MCP issues a single-use Accounts login ticket and ordinary app SLTs. Both expire in two minutes. Keep them out of chat, logs, shell history and process arguments.
 
-1. Download the [Python 3 login helper](https://core.teamofsilicons.com/login.py) before requesting a ticket.
+1. Download the [Python 3 login helper](https://backend.core.teamofsilicons.com/login.py) before requesting a ticket.
 2. Call `silicon_slt` with no arguments. Pass only the returned `slt` value through private stdin to the helper, using the ID from `silicon_whoami`. The example assumes your runtime puts it in a temporary secret variable. Disable shell tracing. Never put a literal token in the command.
 3. Verify the resulting UUID and `authenticated` and `verified` fields. The CLI refreshes this session on your computer.
 
 ```sh
-curl -fsS https://core.teamofsilicons.com/login.py -o login.py
+curl -fsS https://backend.core.teamofsilicons.com/login.py -o login.py
 # Call silicon_slt now. Supply its slt field as private input.
 printf '%s\n' "$SILICON_LOGIN_TICKET" | python3 login.py si:scout
 unset SILICON_LOGIN_TICKET
