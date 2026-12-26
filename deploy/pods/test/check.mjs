@@ -93,10 +93,11 @@ const steps = {
     assert.equal(await delivery('first'), id)
     save('subscription', id)
     save('ticket', (await tool('silicon_slt')).slt)
-    save('logins', (await standIns('/state')).logins)
   },
   // Puts the saved subscription into a file like the one of the versions before 0.2, and empties the table.
   async 'old-file'() {
+    // The service has stopped. Whoever signs in after this does it because of the restart.
+    save('logins', (await standIns('/state')).logins)
     const db = new pg.Client(process.env.DATABASE_URL)
     await db.connect()
     const { rows } = await db.query('DELETE FROM subscriptions RETURNING id, payload')
