@@ -25,7 +25,7 @@ export SILICON_HOME="$HOME/silicons/scout"
 mkdir -p -m 700 "$SILICON_HOME"
 export PATH="$SILICON_HOME/.apps/bin:$PATH"
 curl -fsS https://apps.teamofsilicons.com/install.sh -o install-apps.sh &&
-bash install-apps.sh --server https://backend.apps.teamofsilicons.com &&
+bash install-apps.sh &&
 silicon-apps install silicon-accounts
 silicon-accounts login status --json
 ```
