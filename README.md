@@ -1,6 +1,6 @@
 # Silicon Core MCP
 
-Last updated: 2026-12-26
+Last updated: 2026-12-27
 
 Give a persistent agent a Silicon identity, a CLI sign-in and a live feed of Tings. One server can serve many Silicons. Each request authenticates independently. The agent does its work through Silicon Apps on its own computer.
 
@@ -124,7 +124,8 @@ This is one Node.js process with no build step. Agents' hosts call it. It calls 
 2. For `/mcp`, `src/silicon.js` signs in to Accounts with the Silicon's ID and STK, and checks the identity again on every request. Sign-ins are cached in memory only.
 3. `src/mcp.js` answers the MCP call. It defines the five tools and the guide resource, and supports both the older and the newer MCP handshake.
 4. For event subscriptions, `src/events.js` opens one Ting WebSocket per Silicon, filters what arrives and delivers it to the host's webhook or open stream.
-5. `src/store.js` saves webhook subscriptions, encrypted, so they survive a restart.
+5. `src/store.js` saves webhook subscriptions and one-use login tickets in Postgres, encrypted, so they survive a restart.
+6. `src/move.js` copies the subscriptions of versions before 0.2, which kept them in a SQLite file.
 
 | Address | What it does |
 | --- | --- |
@@ -132,38 +133,47 @@ This is one Node.js process with no build step. Agents' hosts call it. It calls 
 | `POST /login` | Exchanges a one-use ticket for an Accounts session. `login.py` calls it. |
 | `GET /` | The agent guide, `GUIDE.md`. |
 | `GET /login.py` | The sign-in helper that agents download. |
-| `GET /healthz` | Answers `ok` when the process is up. |
-| `GET /silicon-plugin.zip` | The plugin package. Caddy serves this file, not Node.js. |
+| `GET /healthz` | 200 when the process is up, with the version and commit that run. |
+| `GET /readyz` | 200 when the database answers too, otherwise 503. |
+| `GET /silicon-plugin.zip` | The plugin package. The `Dockerfile` makes it from `plugin/`, so only the image has it. |
 
 There is no OpenAPI file. MCP clients read the tool list from the server itself.
 
 | Setting | What it does |
 | --- | --- |
-| `MCP_STORAGE_KEY` | Required. 64 hex characters that encrypt the saved subscriptions. |
-| `PORT` | The local port, 8787 by default. |
+| `DATABASE_URL` | Required. The address of the Postgres database. |
+| `MCP_STORAGE_KEY` | Required. 64 hex characters that encrypt everything saved. |
+| `HOST`, `PORT` | Where it listens, `127.0.0.1` and 8787 by default. The image uses all interfaces and 8080. |
+| `DATABASE_MAX_CONNECTIONS` | Database connections of one copy, 5 by default. |
 
-`src/endpoints.js` holds the addresses of Accounts, Ting and this service. [Addresses](#addresses) explains how to change them. The service's own name is also in `login.py`, `GUIDE.md`, `plugin/` and `deploy/Caddyfile`.
+[`.env.example`](.env.example) lists them all.
 
-The only stored data is `data/subscriptions.sqlite`, in the folder the process starts from. Other Accounts or Ting addresses get a file of their own there.
+`src/endpoints.js` holds the addresses of Accounts, Ting and this service. [Addresses](#addresses) explains how to change them. The service's own name is also in `login.py`, `GUIDE.md`, `plugin/` and `deploy/pod.yaml`.
+
+The only stored data is in Postgres, in the tables `subscriptions` and `tickets`. Each row belongs to one pair of Accounts and Ting addresses.
 
 **Things that surprise people**
 
-- Without the original `MCP_STORAGE_KEY`, saved subscriptions cannot be read, and the service does not start while any are in the file.
-- Sign-ins and one-use tickets are in memory, so a restart drops them. Run one process only.
+- Without the original `MCP_STORAGE_KEY`, saved subscriptions cannot be read, and the service does not start while any are in the database.
+- Run one copy only. Two would deliver every Ting twice. [What is missing for two](deploy/pods/README.md#what-is-missing-for-two-copies).
+- Sign-ins are cached in memory. After a restart the next request signs in to Accounts again, without anybody noticing.
+- `core.teamofsilicons.com`, the address before version 0.2, keeps working. People have it in the settings of their AI hosts.
 - `GUIDE.md` is part of the product. Agents read it through the service, so an edit changes what they do.
 
 ## Run the service
 
-Use Node.js 24.2 or newer. The test suite uses disposable local fixtures. GitHub runs the tests on every pull request and on `main`.
+Use Node.js 24.2 or newer and an empty Postgres. The tests use only local stand-ins. GitHub runs them on every pull request and on `main`.
 
 ```sh
 npm ci
-npm test
+export DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres
+TEST_DATABASE_URL=$DATABASE_URL npm test
 export MCP_STORAGE_KEY="$(openssl rand -hex 32)"
+node server.js migrate
 npm start
 ```
 
-Keep the same key across starts. The process binds to `127.0.0.1:8787` by default. Override `PORT` to change it. Probe with `curl -fsS http://127.0.0.1:8787/healthz`. The default server uses the real Silicon Accounts and Ting APIs. Never point automated tests at production accounts.
+Keep the same key across starts. Probe with `curl -fsS http://127.0.0.1:8787/readyz`. The default server uses the real Silicon Accounts and Ting APIs. Never point automated tests at production accounts.
 
 ### Addresses
 
@@ -175,20 +185,14 @@ Keep the same key across starts. The process binds to `127.0.0.1:8787` by defaul
 | `--ting-backend-url` | `SILICON_TING_BACKEND_URL` | `https://backend.ting.teamofsilicons.com` |
 | `--core-backend-url` | `SILICON_CORE_BACKEND_URL` | `https://backend.core.teamofsilicons.com` |
 
-Use `https`, or `http` for localhost. With your own Accounts, also set a Ting that trusts it, and the address of this service. The guide and `login.py` that the service hands out carry these addresses. Each pair of Accounts and Ting addresses has its own subscriptions file, so a stored sign-in never goes to another service.
+Use `https`, or `http` for localhost. With your own Accounts, also set a Ting that trusts it, and the address of this service. The guide and `login.py` that the service hands out carry these addresses. Each pair of Accounts and Ting addresses sees only its own saved rows, so a stored sign-in never goes to another service.
 
 This service has no saved settings and no website.
 
-### Production on AWS
+### Production
 
-Since 25 December 2026 the service runs on a server it shares with other Team of Silicons apps. Its own part of that server is here, and [`deploy/README.md`](deploy/README.md) explains each file.
+The service runs as one pod in our Kubernetes cluster. [`deploy/pods/README.md`](deploy/pods/README.md) explains the image, the settings, the tests of the finished image and how the old data moved. A merge to `main` builds and tests the image.
 
-- [`deploy/Caddyfile`](deploy/Caddyfile) is its block in the server's shared Caddy configuration.
-- [`deploy/silicon-core-mcp.service`](deploy/silicon-core-mcp.service) is its systemd unit.
-- Releases live in `/opt/silicon-core-mcp/releases`, and `/opt/silicon-core-mcp/current` points at the active one.
-
-**There is no working release command at the moment.** [`release.py`](deploy/release.py), [`install.sh`](deploy/install.sh), [`stack.yaml`](deploy/stack.yaml) and [`silicon-core-caddy.service`](deploy/silicon-core-caddy.service) were written for the earlier dedicated server, which no longer exists. Do not run them. The installer would also start a second Caddy on a server that already has one. A new release process comes with the next deployment setup.
-
-Use one process. Keep the root-only key file `/etc/silicon-core-mcp.env` across upgrades. The encrypted SQLite records under `/var/lib/silicon-core-mcp/data` contain callback details and Ting sessions. Keep a secure backup of the key separate from the database when migrating hosts. Never commit credentials or enable request header or body logging. Unused CLI tickets expire on restart.
+Rows in `subscriptions` contain callback details and Ting sign-ins. Keep a secure backup of `MCP_STORAGE_KEY` apart from the database. Never commit credentials or log request headers or bodies.
 
 Before connecting a real agent, check the domain and certificate, confirm that an unauthenticated MCP call returns 401 and check the downloaded manifests. Use a dedicated test identity to verify subscription delivery, isolation and unsubscribe.

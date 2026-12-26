@@ -16,14 +16,13 @@ needs:
 env:
   SILICON_ACCOUNTS_BACKEND_URL: Where Accounts answers
   SILICON_TING_BACKEND_URL: Where Ting answers
-  SILICON_CORE_BACKEND_URL: Its own address, in the guide and the sign-in helper it hands out
   DATABASE_MAX_CONNECTIONS: Database connections of one copy. Default 5
 
 secrets:
   - DATABASE_URL
   - MCP_STORAGE_KEY   # moves unchanged: without it no saved subscription can be read
 
-optional: [SILICON_ACCOUNTS_BACKEND_URL, SILICON_TING_BACKEND_URL, SILICON_CORE_BACKEND_URL, DATABASE_MAX_CONNECTIONS]
+optional: [SILICON_ACCOUNTS_BACKEND_URL, SILICON_TING_BACKEND_URL, DATABASE_MAX_CONNECTIONS]
 
 calls: [accounts, ting]
 
