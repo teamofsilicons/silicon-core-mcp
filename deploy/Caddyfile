@@ -1,4 +1,4 @@
-core.teamofsilicons.com {
+backend.core.teamofsilicons.com {
 	header {
 		Strict-Transport-Security "max-age=31536000"
 		Referrer-Policy "no-referrer"

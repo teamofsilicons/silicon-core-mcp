@@ -1,9 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { z } from 'zod'
 
-const accountsUrl = 'https://accounts.teamofsilicons.com'
-const tingUrl = 'https://backend.ting.teamofsilicons.com'
-
 class ServiceError extends Error {
   constructor(status = 502) {
     super(`Silicon service returned HTTP ${status}`)
@@ -45,7 +42,7 @@ export class Silicon {
   #tickets = new Map()
   #ting = new Map()
 
-  constructor(accounts = accountsUrl, ting = tingUrl) {
+  constructor(accounts, ting) {
     this.accounts = accounts
     this.ting = ting
   }

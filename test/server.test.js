@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
 import { createHmac, randomBytes, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { createServer } from 'node:http'
+import {
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync,
+} from 'node:fs'
+import { createServer, get } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
-import { createApp } from '../server.js'
-import { Silicon } from '../src/silicon.js'
+import { createApp, subscriptionsFile } from '../server.js'
+import { defaults, endpoints } from '../src/endpoints.js'
 
 const accounts = ['scout', 'helper'].map(handle => ({
   id: 'si:' + handle, uuid: randomUUID(), display_name: handle, kind: 'silicon',
@@ -106,7 +109,7 @@ async function fixture(t, { realSender = false } = {}) {
   let app, base
   async function restart() {
     await app?.close()
-    app = await createApp({ api: new Silicon(service, service), file, key, sender: realSender ? undefined : sender })
+    app = await createApp({ urls: { accounts: service, ting: service, core: 'https://core.example' }, file, key, sender: realSender ? undefined : sender })
     base = await listen(app.http)
   }
   t.after(async () => {
@@ -136,7 +139,7 @@ async function fixture(t, { realSender = false } = {}) {
     return body.error ? { error: body.error, status: response.status } : body.result
   }
   const call = (name, args, who) => rpc('tools/call', { name, arguments: args }, who)
-  return { rpc, call, sockets, request, upstream, restart, callbacks, file }
+  return { rpc, call, sockets, request, upstream, restart, callbacks, file, dir, service, address: () => base }
 }
 
 async function eventually(check) {
@@ -351,4 +354,147 @@ test('a dropped Ting socket reconnects and resumes the same subscription', async
   assert.equal(callbacks[1].headers['X-MCP-Subscription-Id'], sub.id)
   assert.equal(callbacks[1].value.eventId, ting.id)
   verify(callbacks[1])
+})
+
+test('addresses: flag, then environment, then default, and https only', () => {
+  assert.deepEqual(endpoints(), defaults)
+  const env = { SILICON_ACCOUNTS_BACKEND_URL: 'https://accounts.example/', SILICON_TING_BACKEND_URL: '' }
+  assert.deepEqual(endpoints([], env), { ...defaults, accounts: 'https://accounts.example' })
+  assert.equal(endpoints(['--accounts-backend-url', 'http://localhost:9100'], env).accounts, 'http://localhost:9100')
+  for (const bad of ['http://accounts.example', 'https://user:pass@accounts.example', 'https://accounts.example/v1', 'accounts.example'])
+    assert.throws(() => endpoints([], { SILICON_ACCOUNTS_BACKEND_URL: bad }), /accounts-backend-url must be an https address/)
+  // The default keeps today's file. Another Accounts or Ting never sees the sign-ins in it.
+  assert.equal(subscriptionsFile(defaults), 'data/subscriptions.sqlite')
+  const files = [defaults, { ...defaults, accounts: 'https://a.example' }, { ...defaults, ting: 'https://a.example' }].map(subscriptionsFile)
+  assert.equal(new Set(files).size, 3)
+})
+
+test('answers only to its own address, and hands out its own addresses', async t => {
+  const { address, service } = await fixture(t)
+  const as = async (host, path = '/healthz') => {
+    const [response] = await once(get(address() + path, { headers: { Host: host } }), 'response')
+    return { status: response.statusCode, text: Buffer.concat(await response.toArray()).toString() }
+  }
+  assert.equal((await as('core.example')).status, 200)
+  for (const host of ['core.teamofsilicons.com', 'attacker.example']) assert.equal((await as(host)).status, 403)
+  const helper = (await as('core.example', '/login.py')).text
+  assert.ok(helper.includes('CORE = "https://core.example"') && helper.includes(`ACCOUNTS = "${service}"`))
+  assert.ok((await as('core.example', '/')).text.includes('curl -fsS https://core.example/login.py'))
+  const source = readFileSync(new URL('../login.py', import.meta.url), 'utf8')
+  assert.ok(source.includes(`CORE = "${defaults.core}"`) && source.includes(`ACCOUNTS = "${defaults.accounts}"`))
+})
+
+// Stands in for this release's silicon-accounts: it finds a sign-in only in the folder of its Accounts address.
+const accountsCli = String.raw`#!/usr/bin/env node
+const { existsSync, readFileSync } = require('node:fs')
+const { values, positionals } = require('node:util').parseArgs({ allowPositionals: true, options: {
+  json: { type: 'boolean' }, offline: { type: 'boolean' }, 'accounts-backend-url': { type: 'string' },
+} })
+const state_dir = process.env.SILICON_HOME + '/.accounts'
+const commands = {
+  'config home': () => ({ state_dir }),
+  'login status': () => {
+    const url = new URL(values['accounts-backend-url'] || process.env.SILICON_ACCOUNTS_BACKEND_URL).href.replace(/\/+$/, '')
+    const folder = String(new URLSearchParams([[url.replace(/^https:\/\//, ''), '']])).slice(0, -1)
+    const file = state_dir + '/backends/' + folder + '/session.json'
+    const saved = existsSync(file) && JSON.parse(readFileSync(file))
+    if (saved?.url !== url) return { authenticated: false }
+    return { authenticated: true, kind: saved.kind, id: saved.account.id, uuid: saved.account.uuid, url }
+  },
+}
+console.log(JSON.stringify(commands[positionals.join(' ')]()))
+`
+
+// An agent's computer: login.py, silicon-accounts and a private home. status() asks silicon-accounts who is signed in.
+async function computer(t) {
+  const { address, call, dir, service } = await fixture(t)
+  const home = join(dir, 'home')
+  const state = join(home, '.accounts')
+  mkdirSync(home, { mode: 0o700 })
+  const install = cli => writeFileSync(join(dir, 'silicon-accounts'), cli, { mode: 0o755 })
+  install(accountsCli)
+  const run = (command, args, input = '', env = {}) => new Promise(done => {
+    const child = execFile(command, args, { env: { PATH: dir + ':' + process.env.PATH, HOME: home, SILICON_HOME: home, ...env } },
+      (error, out, err) => done({ error, out, err }))
+    child.stdin.end(input)
+  })
+  const login = async ({ accounts = service, core = address() } = {}) => {
+    const { slt } = JSON.parse((await call('silicon_slt')).content[0].text)
+    const result = await run('python3', ['login.py', scout.id, ...accounts ? ['--accounts-backend-url', accounts] : []],
+      slt + '\n', { SILICON_CORE_BACKEND_URL: core })
+    assert.doesNotMatch(result.out + result.err, /mcp_slt_|access_|refresh_/)
+    return result
+  }
+  const status = async (accounts = service) => {
+    const { out } = await run(join(dir, 'silicon-accounts'), ['login', 'status', '--json'], '', { SILICON_ACCOUNTS_BACKEND_URL: accounts })
+    const { authenticated, id, uuid, url } = JSON.parse(out)
+    return authenticated ? { id, uuid, url } : false
+  }
+  return { login, status, state, service, install, file: join(state, 'backends', encodeURIComponent(service), 'session.json') }
+}
+
+const signedIn = url => ({ id: scout.id, uuid: scout.uuid, url })
+const mode = path => statSync(path).mode & 0o777
+
+test('login.py signs the agent in, as silicon-accounts itself reports', async t => {
+  const { login, status, service, file } = await computer(t)
+  assert.match((await login({ accounts: '' })).err, /Unexpected Silicon account/)
+  assert.match((await login({ accounts: 'http://accounts.example' })).err, /https address/)
+  assert.equal(await status(), false)
+  assert.match((await login()).out, /Installed Accounts session/)
+  assert.deepEqual(await status(), signedIn(service))
+  assert.equal(mode(file), 0o600)
+  for (let path = dirname(file); !path.endsWith('home'); path = dirname(path)) assert.equal(mode(path), 0o700)
+  // Another ticket never replaces that sign-in.
+  const before = readFileSync(file)
+  assert.match((await login()).err, /Session exists/)
+  assert.deepEqual(readFileSync(file), before)
+})
+
+test('login.py finds the folder of an https Accounts', async t => {
+  const { login, status, state } = await computer(t)
+  const accounts = 'https://accounts.example'
+  const core = createServer((req, res) => res.end(JSON.stringify({ url: accounts, kind: 'silicon', account: scout, access_token: 'fake' })))
+  t.after(() => core.close())
+  assert.match((await login({ accounts, core: await listen(core) })).out, /Installed Accounts session/)
+  assert.deepEqual(await status(accounts), signedIn(accounts))
+  assert.ok(existsSync(join(state, 'backends', 'accounts.example', 'session.json')))
+})
+
+test('login.py leaves the session.json of earlier versions alone', async t => {
+  const { login, status, state, service } = await computer(t)
+  const earlier = join(state, 'session.json')
+  const text = JSON.stringify({ url: service, kind: 'silicon', account: scout, access_token: 'earlier' })
+  mkdirSync(state, { mode: 0o700 })
+  writeFileSync(earlier, text, { mode: 0o600 })
+  assert.equal(await status(), false)
+  assert.match((await login()).out, /Installed Accounts session/)
+  assert.deepEqual(await status(), signedIn(service))
+  assert.equal(readFileSync(earlier, 'utf8'), text)
+})
+
+test('login.py keeps nothing when silicon-accounts does not see the sign-in', async t => {
+  const { login, state, service, install, file } = await computer(t)
+  const other = JSON.stringify({ authenticated: true, ...helper, url: service })
+  // An older CLI refuses the unknown flag. The others answer, but not with this sign-in.
+  for (const answer of ['exit 2', 'echo null', `echo '{"authenticated":false}'`, `echo '${other}'`]) {
+    install(`#!/bin/sh\nif [ "$1" = config ]; then echo '${JSON.stringify({ state_dir: state })}'; else ${answer}; fi\n`)
+    const { error, out, err } = await login()
+    assert.ok(error && !out.includes('Installed'))
+    assert.match(err, /Update silicon-accounts/)
+    assert.deepEqual(readdirSync(dirname(file)), [])
+  }
+})
+
+test('login.py refuses a home that is not private or is a symlink', async t => {
+  const { login, status, state } = await computer(t)
+  mkdirSync(state)
+  chmodSync(state, 0o755)
+  assert.match((await login()).err, /private Accounts home/)
+  chmodSync(state, 0o700)
+  mkdirSync(join(state, 'elsewhere'), { mode: 0o700 })
+  symlinkSync('elsewhere', join(state, 'backends'))
+  assert.match((await login()).err, /private Accounts home/)
+  assert.deepEqual(readdirSync(join(state, 'elsewhere')), [])
+  assert.equal(await status(), false)
 })

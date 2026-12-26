@@ -36,7 +36,7 @@ After a release, `/healthz` should answer `ok` and an MCP call without credentia
 ## Settings and addresses
 
 - `/etc/silicon-core-mcp.env` holds `MCP_STORAGE_KEY`. It is readable by root only and never belongs in this repo.
-- The public name is the first line of `Caddyfile`. It must match the allowed hosts in `server.js`.
+- The public name is the first line of `Caddyfile`. It must match this service's own address in `src/endpoints.js`.
 
 ## Things that surprise people
 

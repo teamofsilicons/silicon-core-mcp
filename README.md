@@ -4,7 +4,7 @@ Last updated: 2026-12-26
 
 Give a persistent agent a Silicon identity, a CLI sign-in and a live feed of Tings. One server can serve many Silicons. Each request authenticates independently. The agent does its work through Silicon Apps on its own computer.
 
-- **Remote endpoint** · `https://core.teamofsilicons.com/mcp` over Streamable HTTP
+- **Remote endpoint** · `https://backend.core.teamofsilicons.com/mcp` over Streamable HTTP
 - **Agent instructions** · [Silicon Ecosystem guide](GUIDE.md), also served at `/`, as `silicon://ecosystem/guide` and by the `silicon_guide` tool
 - **Operator setup** · [Run the service](#run-the-service)
 - **The code** · [How the code works](#how-the-code-works)
@@ -30,7 +30,7 @@ The host creates the subscription after you choose an action. Adding the server 
 
 ### OpenAI Dots
 
-Download the [plugin ZIP](https://core.teamofsilicons.com/silicon-plugin.zip) for a private workspace that supports [fixed bearer keys](https://developers.openai.com/plugins/build/plugins#fixed-bearer-tokens-and-api-keys). It contains only the [two manifests](plugin/). Connect the plugin to the Dot, supply the combined token at connection time and ask the Dot to monitor the event. Check that the plugin scan lists both tools and `ting.received`. See [MCP Events for Dots](https://developers.openai.com/plugins/build/mcp-events).
+Download the [plugin ZIP](https://backend.core.teamofsilicons.com/silicon-plugin.zip) for a private workspace that supports [fixed bearer keys](https://developers.openai.com/plugins/build/plugins#fixed-bearer-tokens-and-api-keys). It contains only the [two manifests](plugin/). Connect the plugin to the Dot, supply the combined token at connection time and ask the Dot to monitor the event. Check that the plugin scan lists both tools and `ting.received`. See [MCP Events for Dots](https://developers.openai.com/plugins/build/mcp-events).
 
 This package uses OpenAI's `extensions["com.openai"].auth` field. The generic Agent Plugins 1.0 MCP schema rejects that vendor field. Use the server URL and header settings above for generic clients. The [public OpenAI directory](https://developers.openai.com/plugins/deploy/submission#authentication-limitations) requires a different auth setup for a protected server. This service does not implement OAuth.
 
@@ -43,7 +43,7 @@ Merge the following into the gateway configuration. Set `SILICON_MCP_TOKEN` in i
   "mcp": {
     "servers": {
       "silicon": {
-        "url": "https://core.teamofsilicons.com/mcp",
+        "url": "https://backend.core.teamofsilicons.com/mcp",
         "transport": "streamable-http",
         "headers": { "Authorization": "Bearer ${SILICON_MCP_TOKEN}" }
       }
@@ -69,7 +69,7 @@ On a release with [Hermes MCP Events](https://hermes-agent.nousresearch.com/docs
 ```yaml
 mcp_servers:
   silicon:
-    url: https://core.teamofsilicons.com/mcp
+    url: https://backend.core.teamofsilicons.com/mcp
     headers:
       Authorization: "Bearer ${SILICON_MCP_TOKEN}"
     events: true
@@ -96,7 +96,7 @@ Use the Streamable HTTP URL and private bearer header where the host accepts cus
 | `ting_inbox` | Newest-first summaries, optional `app_id`, `type`, `read`, `silent`, `cursor` and `limit` (1–100) |
 | `ting_get` | Complete owned notification by `id`, leaving read state intact |
 
-The Accounts service reserves the first-party `silicon-accounts` audience. CLI 0.8 cannot redeem an ordinary app SLT for itself. The MCP therefore issues a random `mcp_slt_` ticket, valid once for 120 seconds. The helper takes it on stdin, exchanges it at `POST /login` and installs an Accounts session in the CLI's selected home. The CLI receives the session's refresh credentials directly. The MCP removes this session from its sign-in cache at issuance and verifies the identity again on redemption. The helper refuses to overwrite an existing sign-in. Use the normal CLI logout to end it. See the [CLI walkthrough](GUIDE.md#sign-in-without-the-stk).
+The Accounts service reserves the first-party `silicon-accounts` audience. CLI 0.8 cannot redeem an ordinary app SLT for itself. The MCP therefore issues a random `mcp_slt_` ticket, valid once for 120 seconds. The helper takes it on stdin, exchanges it at `POST /login` and installs an Accounts session in the CLI's selected home. The CLI reads it from `.accounts/backends/<address>/session.json`, so `login.py` has to name that folder exactly as the CLI does. The helper then asks the CLI whether it sees the sign-in. If not, it removes the file and says to update `silicon-accounts`. A `session.json` directly in `.accounts/` is from an earlier CLI, and the helper leaves it alone. The CLI receives the session's refresh credentials directly. The MCP removes this session from its sign-in cache at issuance and verifies the identity again on redemption. The helper refuses to overwrite an existing sign-in. Use the normal CLI logout to end it. See the [CLI walkthrough](GUIDE.md#sign-in-without-the-stk).
 
 ### Events
 
@@ -142,9 +142,9 @@ There is no OpenAPI file. MCP clients read the tool list from the server itself.
 | `MCP_STORAGE_KEY` | Required. 64 hex characters that encrypt the saved subscriptions. |
 | `PORT` | The local port, 8787 by default. |
 
-The addresses of Accounts and Ting are constants at the top of `src/silicon.js`. The service's own public name is in `server.js`, `login.py`, `GUIDE.md`, `plugin/` and `deploy/Caddyfile`.
+`src/endpoints.js` holds the addresses of Accounts, Ting and this service. [Addresses](#addresses) explains how to change them. The service's own name is also in `login.py`, `GUIDE.md`, `plugin/` and `deploy/Caddyfile`.
 
-The only stored data is `data/subscriptions.sqlite`, in the folder the process starts from.
+The only stored data is `data/subscriptions.sqlite`, in the folder the process starts from. Other Accounts or Ting addresses get a file of their own there.
 
 **Things that surprise people**
 
@@ -164,6 +164,20 @@ npm start
 ```
 
 Keep the same key across starts. The process binds to `127.0.0.1:8787` by default. Override `PORT` to change it. Probe with `curl -fsS http://127.0.0.1:8787/healthz`. The default server uses the real Silicon Accounts and Ting APIs. Never point automated tests at production accounts.
+
+### Addresses
+
+[`src/endpoints.js`](src/endpoints.js) holds every address. A flag wins over the environment variable, which wins over the default. Changing one needs a restart, not a new build.
+
+| Flag | Environment variable | Default |
+| --- | --- | --- |
+| `--accounts-backend-url` | `SILICON_ACCOUNTS_BACKEND_URL` | `https://backend.accounts.teamofsilicons.com` |
+| `--ting-backend-url` | `SILICON_TING_BACKEND_URL` | `https://backend.ting.teamofsilicons.com` |
+| `--core-backend-url` | `SILICON_CORE_BACKEND_URL` | `https://backend.core.teamofsilicons.com` |
+
+Use `https`, or `http` for localhost. With your own Accounts, also set a Ting that trusts it, and the address of this service. The guide and `login.py` that the service hands out carry these addresses. Each pair of Accounts and Ting addresses has its own subscriptions file, so a stored sign-in never goes to another service.
+
+This service has no saved settings and no website.
 
 ### Production on AWS
 

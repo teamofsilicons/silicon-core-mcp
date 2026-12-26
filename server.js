@@ -1,20 +1,35 @@
+import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { toNodeHandler } from '@modelcontextprotocol/node'
 import { hostHeaderValidationResponse, originValidationResponse } from '@modelcontextprotocol/server'
 import { Silicon } from './src/silicon.js'
-import { guide, protocol } from './src/mcp.js'
+import { defaults, endpoints, hosts } from './src/endpoints.js'
+import { protocol } from './src/mcp.js'
 import { tingEvents } from './src/events.js'
 
-const hosts = ['core.teamofsilicons.com', 'localhost', '127.0.0.1', '::1']
-const helper = readFileSync(new URL('login.py', import.meta.url), 'utf8')
+// What agents download names this service's own addresses, so a sign-in never goes to another Core or Accounts.
+function page(name, urls) {
+  const text = readFileSync(new URL(name, import.meta.url), 'utf8')
+  return Object.keys(defaults).reduce((t, app) => t.replaceAll(defaults[app], urls[app]), text)
+}
 
-export async function createApp({ api = new Silicon(), file, key, sender }) {
+// Stored Ting sign-ins stay with the services that issued them. Other addresses start with an empty file.
+export function subscriptionsFile({ accounts, ting }) {
+  if (accounts === defaults.accounts && ting === defaults.ting) return 'data/subscriptions.sqlite'
+  return `data/subscriptions-${createHash('sha256').update(accounts + ' ' + ting).digest('hex').slice(0, 16)}.sqlite`
+}
+
+export async function createApp({ urls = defaults, file, key, sender }) {
+  const api = new Silicon(urls.accounts, urls.ting)
+  const allowed = hosts(urls.core)
+  const guide = page('GUIDE.md', urls)
+  const helper = page('login.py', urls)
   const events = await tingEvents(api, file, key, sender)
-  const mcp = protocol(api, events.extension)
+  const mcp = protocol(api, events.extension, guide)
 
   async function route(request) {
-    const rejection = hostHeaderValidationResponse(request, hosts) ?? originValidationResponse(request, hosts)
+    const rejection = hostHeaderValidationResponse(request, allowed) ?? originValidationResponse(request, allowed)
     if (rejection) return rejection
     const { pathname, search } = new URL(request.url)
     if (search) return new Response(null, { status: 400 })
@@ -55,9 +70,10 @@ export async function createApp({ api = new Silicon(), file, key, sender }) {
 if (import.meta.main) {
   const key = process.env.MCP_STORAGE_KEY
   if (!/^[0-9a-f]{64}$/i.test(key ?? '')) throw new Error('Set MCP_STORAGE_KEY to 32 random bytes in hex')
+  const urls = endpoints(process.argv.slice(2), process.env)
   process.umask(0o077)
   mkdirSync('data', { recursive: true })
-  const app = await createApp({ file: 'data/subscriptions.sqlite', key: Buffer.from(key, 'hex') })
+  const app = await createApp({ urls, file: subscriptionsFile(urls), key: Buffer.from(key, 'hex') })
   const port = Number(process.env.PORT ?? 8787)
   app.http.listen(port, '127.0.0.1', () => console.log(`Silicon Core MCP listening on http://127.0.0.1:${port}/mcp`))
   for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => app.close())
