@@ -9,8 +9,8 @@ const uri = 'silicon://ecosystem/guide'
 const text = value => ({ content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }] })
 const appId = z.string().regex(/^[a-z0-9_-]{2,40}$/)
 
-function server(api, extension, guide, auth) {
-  const mcp = new McpServer({ name: 'silicon', version: '0.1.0' }, {
+function server(api, extension, guide, version, auth) {
+  const mcp = new McpServer({ name: 'silicon', version }, {
     instructions, capabilities: { events: {} }, extensions: [extension],
   })
   // The draft webhook profile uses a different callback error number from SEP-3415.
@@ -60,8 +60,8 @@ function server(api, extension, guide, auth) {
   return mcp
 }
 
-export function protocol(api, extension, guide) {
-  const modern = createMcpHandler(({ authInfo }) => server(api, extension, guide, authInfo.extra))
+export function protocol(api, extension, guide, version) {
+  const modern = createMcpHandler(({ authInfo }) => server(api, extension, guide, version, authInfo.extra))
   return {
     close: () => modern.close(),
     async fetch(request, auth) {
@@ -91,7 +91,7 @@ export function protocol(api, extension, guide) {
         if (['*/*', 'application/json'].includes(headers.get('accept')))
           headers.set('accept', 'application/json, text/event-stream')
         const transport = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true })
-        const mcp = server(api, extension, guide, auth)
+        const mcp = server(api, extension, guide, version, auth)
         try {
           await mcp.connect(transport)
           return await transport.handleRequest(request, { parsedBody: body, authInfo })

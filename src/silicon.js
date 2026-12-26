@@ -39,12 +39,12 @@ function credentials(headers) {
 
 export class Silicon {
   #logins = new Map()
-  #tickets = new Map()
   #ting = new Map()
 
-  constructor(accounts, ting) {
+  constructor(accounts, ting, tickets) {
     this.accounts = accounts
     this.ting = ting
+    this.tickets = tickets
   }
 
   async authenticate(headers) {
@@ -74,15 +74,15 @@ export class Silicon {
       if (me.uuid !== session.account.uuid || me.id !== id) throw new ServiceError(401)
       return {
         me, access,
-        issueTicket: () => {
+        issueTicket: async () => {
           // Hand off exactly one refresh family. Concurrent callers cannot both take it.
           if (this.#logins.get(key) !== login) throw new ServiceError(409)
           clearTimeout(session.expiry)
           this.#logins.delete(key)
           const slt = 'mcp_slt_' + randomBytes(32).toString('base64url')
           const expires_at = new Date(Date.now() + 120_000).toISOString()
-          this.#tickets.set(slt, { session, expires_at })
-          setTimeout(() => this.#tickets.delete(slt), 120_000).unref()
+          const { account, tokens, expires, signedIn } = session
+          await this.tickets.save(slt, { account, tokens, expires, signedIn }, expires_at)
           return { slt, expires_at, app_id: 'silicon-accounts', id: me.id }
         },
       }
@@ -96,10 +96,9 @@ export class Silicon {
   }
 
   async redeem(slt) {
-    const ticket = this.#tickets.get(slt)
-    this.#tickets.delete(slt)
-    if (!ticket || Date.parse(ticket.expires_at) <= Date.now()) throw new ServiceError(401)
-    const { account, tokens, expires, signedIn } = ticket.session
+    const session = await this.tickets.take(slt)
+    if (!session) throw new ServiceError(401)
+    const { account, tokens, expires, signedIn } = session
     const me = profile.parse(await request(this.accounts + '/v1/me', tokens.access_token))
     if (me.uuid !== account.uuid || me.id !== account.id) throw new ServiceError(401)
     // shortcut: Accounts CLI 0.8 has no first-party SLT grant, retire when it accepts one.

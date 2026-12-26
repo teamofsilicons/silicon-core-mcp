@@ -8,10 +8,22 @@ import {
 import { createServer, get } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { test } from 'node:test'
+import { DatabaseSync } from 'node:sqlite'
+import { after, before, test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
-import { createApp, subscriptionsFile } from '../server.js'
-import { defaults, endpoints } from '../src/endpoints.js'
+import { createApp } from '../server.js'
+import { defaults, endpoints, hosts } from '../src/endpoints.js'
+import { moveData } from '../src/move.js'
+import { connect, migrate, services, Subscriptions, Vault } from '../src/store.js'
+
+const { version: packageVersion } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+// An empty Postgres that these tests may fill, for example postgres://postgres:postgres@localhost:5432/postgres
+const db = connect(process.env.TEST_DATABASE_URL)
+before(async () => {
+  await migrate(db)
+  await migrate(db)
+})
+after(() => db.end())
 
 const accounts = ['scout', 'helper'].map(handle => ({
   id: 'si:' + handle, uuid: randomUUID(), display_name: handle, kind: 'silicon',
@@ -40,8 +52,7 @@ async function listen(server) {
 
 async function fixture(t, { realSender = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'silicon-core-mcp-'))
-  const file = join(dir, 'subscriptions.sqlite')
-  const key = randomBytes(32)
+  const vault = new Vault(randomBytes(32))
   const upstream = { calls: [], revoked: false, denied: false, items: [message(scout)] }
   const mock = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost')
@@ -50,6 +61,7 @@ async function fixture(t, { realSender = false } = {}) {
     const input = data && JSON.parse(data)
     const bearer = req.headers.authorization?.slice(7)
     upstream.calls.push({ path: url.pathname, params: url.searchParams, input, bearer })
+    if (upstream.slow) await delay(upstream.slow)
     function reply(value, status = 200) {
       res.writeHead(status, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify(value))
@@ -106,10 +118,12 @@ async function fixture(t, { realSender = false } = {}) {
     return { status: 204, body: '' }
   }
 
+  const urls = { accounts: service, ting: service, core: 'https://core.example' }
+  const stored = () => db.query('SELECT id, payload FROM subscriptions WHERE services = $1', [services(urls)]).then(r => r.rows)
   let app, base
   async function restart() {
     await app?.close()
-    app = await createApp({ urls: { accounts: service, ting: service, core: 'https://core.example' }, file, key, sender: realSender ? undefined : sender })
+    app = await createApp({ urls, db, vault, sender: realSender ? undefined : sender })
     base = await listen(app.http)
   }
   t.after(async () => {
@@ -117,6 +131,7 @@ async function fixture(t, { realSender = false } = {}) {
     globalThis.WebSocket = OriginalSocket
     mock.close()
     rmSync(dir, { recursive: true })
+    await db.query('DELETE FROM subscriptions WHERE services = $1', [services(urls)])
   })
   await restart()
 
@@ -139,7 +154,7 @@ async function fixture(t, { realSender = false } = {}) {
     return body.error ? { error: body.error, status: response.status } : body.result
   }
   const call = (name, args, who) => rpc('tools/call', { name, arguments: args }, who)
-  return { rpc, call, sockets, request, upstream, restart, callbacks, file, dir, service, address: () => base }
+  return { rpc, call, sockets, request, upstream, restart, stop: () => app.close(), callbacks, stored, dir, service, address: () => base }
 }
 
 async function eventually(check) {
@@ -210,7 +225,7 @@ test('Ting ownership, pagination and untrusted input', async t => {
 })
 
 test('verified webhooks isolate accounts, filter DM receipts, rotate keys, survive restart and stop', async t => {
-  const { callbacks, rpc, sockets, restart, file } = await fixture(t)
+  const { callbacks, rpc, sockets, restart, stored } = await fixture(t)
   const first = await rpc('events/subscribe', subscription)
   assert.match(first.id, /^sub_/)
   assert.equal(first.cursor, null)
@@ -242,7 +257,8 @@ test('verified webhooks isolate accounts, filter DM receipts, rotate keys, survi
   assert.equal(delivered.value.eventId, good.id)
   assert.equal(delivered.value.timestamp, good.created_at)
   assert.deepEqual(delivered.value.data.data, good.data)
-  const bytes = readFileSync(file)
+  const bytes = Buffer.concat((await stored()).map(row => row.payload))
+  assert.ok(bytes.length)
   for (const token of [stk, 'ting_' + scout.uuid, key, 'secret-route']) assert.equal(bytes.includes(token), false)
   await restart()
   const { name, arguments: args, delivery: { mode, url } } = subscription
@@ -363,20 +379,27 @@ test('addresses: flag, then environment, then default, and https only', () => {
   assert.equal(endpoints(['--accounts-backend-url', 'http://localhost:9100'], env).accounts, 'http://localhost:9100')
   for (const bad of ['http://accounts.example', 'https://user:pass@accounts.example', 'https://accounts.example/v1', 'accounts.example'])
     assert.throws(() => endpoints([], { SILICON_ACCOUNTS_BACKEND_URL: bad }), /accounts-backend-url must be an https address/)
-  // The default keeps today's file. Another Accounts or Ting never sees the sign-ins in it.
-  assert.equal(subscriptionsFile(defaults), 'data/subscriptions.sqlite')
-  const files = [defaults, { ...defaults, accounts: 'https://a.example' }, { ...defaults, ting: 'https://a.example' }].map(subscriptionsFile)
-  assert.equal(new Set(files).size, 3)
+  // Another Accounts or Ting never sees the saved sign-ins of these.
+  const names = [defaults, { ...defaults, accounts: 'https://a.example' }, { ...defaults, ting: 'https://a.example' }].map(services)
+  assert.equal(new Set(names).size, 3)
 })
 
 test('answers only to its own address, and hands out its own addresses', async t => {
   const { address, service } = await fixture(t)
-  const as = async (host, path = '/healthz') => {
+  const as = async (host, path = '/login.py') => {
     const [response] = await once(get(address() + path, { headers: { Host: host } }), 'response')
     return { status: response.statusCode, text: Buffer.concat(await response.toArray()).toString() }
   }
   assert.equal((await as('core.example')).status, 200)
   for (const host of ['core.teamofsilicons.com', 'attacker.example']) assert.equal((await as(host)).status, 403)
+  // The name of the versions before 0.2 keeps working next to the new one, and only there.
+  assert.deepEqual(hosts(defaults.core).slice(0, 2), ['backend.core.teamofsilicons.com', 'core.teamofsilicons.com'])
+  // Kubernetes and the load balancer ask with the address of the pod.
+  for (const path of ['/healthz', '/readyz']) {
+    const { status, text } = await as('10.0.0.7:8080', path)
+    assert.equal(status, 200)
+    assert.deepEqual(JSON.parse(text), { status: 'ok', version: packageVersion, commit: 'unknown' })
+  }
   const helper = (await as('core.example', '/login.py')).text
   assert.ok(helper.includes('CORE = "https://core.example"') && helper.includes(`ACCOUNTS = "${service}"`))
   assert.ok((await as('core.example', '/')).text.includes('curl -fsS https://core.example/login.py'))
@@ -497,4 +520,75 @@ test('login.py refuses a home that is not private or is a symlink', async t => {
   assert.match((await login()).err, /private Accounts home/)
   assert.deepEqual(readdirSync(join(state, 'elsewhere')), [])
   assert.equal(await status(), false)
+})
+
+test('a login ticket works once and survives a restart', async t => {
+  const { call, request, restart } = await fixture(t)
+  const { slt } = JSON.parse((await call('silicon_slt')).content[0].text)
+  const { rows } = await db.query('SELECT id, payload FROM tickets')
+  for (const secret of [slt, 'refresh_secret']) assert.ok(rows.every(r => !Buffer.concat([r.id, r.payload]).includes(secret)))
+  await restart()
+  const answers = await Promise.all([1, 2, 3].map(() => request('/login', slt)))
+  assert.deepEqual(answers.map(r => r.status).sort(), [200, 401, 401])
+  const session = await answers.find(r => r.status === 200).json()
+  assert.equal(session.account.uuid, scout.uuid)
+  assert.equal(session.refresh_token, 'refresh_secret')
+})
+
+test('stopping finishes a running request and ends open event streams', { timeout: 10_000 }, async t => {
+  const { request, call, sockets, stop, upstream } = await fixture(t)
+  const stream = await request('/mcp', JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'events/stream', params: { name: 'ting.received' } }), {
+    Authorization: 'Bearer ' + scout.id + ':' + stk, Accept: 'application/json, text/event-stream',
+  })
+  await eventually(() => sockets.size === 1)
+  upstream.slow = 500
+  const running = call('silicon_whoami')
+  await delay(100)
+  const started = Date.now()
+  await stop()
+  assert.ok(Date.now() - started < 5000)
+  assert.equal(JSON.parse((await running).content[0].text).id, scout.id)
+  await stream.text().catch(() => {})
+  assert.equal(sockets.size, 0)
+})
+
+// Written by src/store.js of 0.1 (8184d09) with a key of 32 times the byte 7.
+const oldRecord = 'lOtDpI+DslueYmK8IzNZMQkQh9uLvqFTM3mijwoXHJomRk/fvvzNICCXQKE46qqpvomnQvxK0Ah02AgM3/W73SWFdzOd2PxPYfbo3RPNHBqebTxBDnZWVsfWjnpBFYiB8W2a6OdjHybGhf4rf1iaWngxiWX0SwyuYsDVz0dQkYGGGJb43wIs0QMSD0rLOEQSYUEj/wq7k/6QnJpxqfDk4HGOLHnQAhCZn8jJxeTp3IwRr5RU25bLgNE='
+
+test('move-data copies the old file once, compares it, and stops at a difference', async t => {
+  const from = mkdtempSync(join(tmpdir(), 'silicon-core-old-'))
+  const where = 'move-data ' + randomUUID()
+  t.after(async () => {
+    rmSync(from, { recursive: true })
+    await db.query('DELETE FROM subscriptions WHERE services = $1', [where])
+  })
+  const vault = new Vault(Buffer.alloc(32, 7))
+  const move = (options = {}) => moveData({ from, db, vault, services: where, ...options })
+  await assert.rejects(move(), /subscriptions.sqlite is missing/)
+
+  const old = new DatabaseSync(join(from, 'subscriptions.sqlite'))
+  old.exec('CREATE TABLE subscriptions (id TEXT PRIMARY KEY, payload BLOB NOT NULL)')
+  const add = (id, payload) => old.prepare('INSERT INTO subscriptions VALUES (?, ?)').run(id, payload)
+  add('sub_old', Buffer.from(oldRecord, 'base64'))
+  for (const id of ['Z', 'a', 'é🌿', 'x'.repeat(300)]) add(id, vault.seal(id, { id, name: 'ting.received', long: 'ö'.repeat(5000) }))
+  const before = readFileSync(join(from, 'subscriptions.sqlite'))
+
+  await assert.rejects(move({ vault: new Vault(randomBytes(32)) }), /does not open old record 1 of 5/)
+  const store = new Subscriptions(db, vault, where, () => 'ting')
+  assert.equal(await store.get('sub_old'), undefined)
+  const first = await move()
+  assert.deepEqual([first.old, first.copied, first.already_there], [5, 5, 0])
+  assert.deepEqual({ ...await move(), copied: 5, already_there: 0 }, first)
+  const record = await store.get('sub_old')
+  assert.equal(record.session, 'ting_old')
+  assert.equal(record.note, 'ünï 🌿')
+  assert.deepEqual(readFileSync(join(from, 'subscriptions.sqlite')), before)
+
+  // Something newer in the new database is never replaced.
+  await store.put({ ...record, principal: 'p', note: 'newer' })
+  add('late', vault.seal('late', { id: 'late' }))
+  await assert.rejects(move(), /differs from the old data/)
+  assert.equal((await store.get('sub_old')).note, 'newer')
+  assert.equal(await store.get('late'), undefined)
+  old.close()
 })

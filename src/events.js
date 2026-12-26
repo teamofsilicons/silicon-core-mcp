@@ -2,6 +2,7 @@ import { createHmac, randomUUID } from 'node:crypto'
 import { EventsError, EventsExtension, WEBHOOK_SUBSCRIPTION_ID_HEADER } from '@modelcontextprotocol/server/ext/events'
 import { nodeWebhookSender } from '@modelcontextprotocol/server/ext/events/node'
 import { z } from 'zod'
+import { log } from './log.js'
 import { Subscriptions } from './store.js'
 
 const name = 'ting.received'
@@ -117,9 +118,9 @@ function receive(api, uuid, token, handle, revoked) {
   }
 }
 
-export async function tingEvents(api, file, key, sender = nodeWebhookSender()) {
+export async function tingEvents(api, { db, vault, services }, sender = nodeWebhookSender()) {
   const feeds = new Map()
-  const store = new Subscriptions(file, key, uuid => feeds.get(uuid)?.token)
+  const store = new Subscriptions(db, vault, services, uuid => feeds.get(uuid)?.token)
   const extension = new EventsExtension({
     getPrincipal: ctx => ctx.http.authInfo.clientId,
     webhookTtlMs: 24 * 60 * 60 * 1000,
@@ -127,7 +128,9 @@ export async function tingEvents(api, file, key, sender = nodeWebhookSender()) {
     async webhookSender(request) {
       const event = JSON.parse(request.body)
       if (event.eventId) {
-        const record = await store.get(request.headers[WEBHOOK_SUBSCRIPTION_ID_HEADER])
+        // Without an answer from the database, the SDK tries this event again later.
+        const record = await store.get(request.headers[WEBHOOK_SUBSCRIPTION_ID_HEADER]).catch(() => 'unknown')
+        if (record === 'unknown') return { error: 'connection_refused' }
         if (!record || record.expiresAt <= Date.now() || record.url !== request.url ||
             !matches(record, event, record.arguments)) return { status: 410, body: '' }
         try {
@@ -140,7 +143,7 @@ export async function tingEvents(api, file, key, sender = nodeWebhookSender()) {
       }
       return sender(request)
     },
-    onerror: () => console.warn('MCP event delivery failed'),
+    onerror: () => log('warn', 'MCP event delivery failed'),
   })
   const handle = extension.registerEvent(name, {
     description: 'A Ting delivered to this Silicon. For new DMs use type dm.syncChanged and event message.created. Read the referenced message with DM.',
@@ -161,7 +164,7 @@ export async function tingEvents(api, file, key, sender = nodeWebhookSender()) {
         api.forgetTing(uuid)
         for (const subscriptionId of [...feed.ids]) {
           handle.terminate(new EventsError('forbidden', 'Ting sign-in ended.'), { subscriptionId })
-            .catch(() => console.warn('Could not end a revoked subscription'))
+            .catch(() => log('warn', 'Could not end a revoked subscription'))
         }
       })
       feeds.set(uuid, feed)
@@ -180,32 +183,35 @@ export async function tingEvents(api, file, key, sender = nodeWebhookSender()) {
   }
 
   // Restored webhook records have no SDK expiry timer until the first refresh.
-  const timers = new Set()
-  for await (const record of store.listByName(name)) {
-    const { id, principal, session, expiresAt } = record
+  const timers = new Map()
+  const expireAfter = (delay, id, principal) => timers.set(id, setTimeout(async () => {
+    timers.delete(id)
+    try {
+      const current = await store.get(id)
+      if (current && current.expiresAt <= Date.now()) await store.delete(id)
+      if (!current || current.expiresAt <= Date.now()) detach(principal, id)
+    } catch {
+      log('warn', 'Could not check an expired subscription')
+      expireAfter(60_000, id, principal)
+    }
+  }, delay).unref())
+  for await (const { id, principal, session, expiresAt } of store.listByName(name)) {
     if (expiresAt <= Date.now()) {
       await store.delete(id)
       continue
     }
     api.restoreTing(principal, session)
-    attach(principal, id, session).ready.catch(() => console.warn('Reconnecting to Ting'))
-    const timer = setTimeout(async () => {
-      timers.delete(timer)
-      const current = await store.get(id)
-      if (current && current.expiresAt <= Date.now()) {
-        await store.delete(id)
-        detach(principal, id)
-      }
-    }, expiresAt - Date.now()).unref()
-    timers.add(timer)
+    attach(principal, id, session).ready.catch(() => log('warn', 'Reconnecting to Ting'))
+    expireAfter(expiresAt - Date.now(), id, principal)
   }
 
   return {
-    extension,
-    close() {
-      for (const timer of timers) clearTimeout(timer)
+    extension, restored: timers.size,
+    // Takes no new Tings, and gives the deliveries that already started some time to arrive.
+    async close(wait) {
+      for (const timer of timers.values()) clearTimeout(timer)
       for (const feed of feeds.values()) feed.close()
-      store.db.close()
+      await extension.settled({ signal: AbortSignal.timeout(wait) }).catch(() => log('warn', 'Stopped with unfinished event deliveries'))
     },
   }
 }

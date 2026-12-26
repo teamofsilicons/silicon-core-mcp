@@ -7,7 +7,9 @@ export const defaults = {
   core: 'https://backend.core.teamofsilicons.com',
 }
 const local = ['localhost', '127.0.0.1', '[::1]']
-export const hosts = core => [new URL(core).hostname, 'localhost', '127.0.0.1', '::1']
+// The name of the versions before 0.2 keeps working: people have it in the settings of their AI hosts.
+const earlier = 'core.teamofsilicons.com'
+export const hosts = core => [new URL(core).hostname, ...core === defaults.core ? [earlier] : [], 'localhost', '127.0.0.1', '::1']
 
 function origin(value, name) {
   const url = URL.canParse(value) ? new URL(value) : null
