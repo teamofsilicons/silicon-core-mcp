@@ -67,20 +67,20 @@ async function fixture(t, { realSender = false } = {}) {
       res.end(JSON.stringify(value))
     }
     const account = accounts.find(a => a.id === input?.id || bearer?.endsWith(a.uuid) || input?.slt === 'slt_ting_' + a.uuid)
-    if (url.pathname === '/v1/silicons/login' && account && input.stk === stk)
+    if (url.pathname === '/silicons/login' && account && input.stk === stk)
       return reply({ account, access_token: 'access_' + account.uuid, refresh_token: 'refresh_secret', expires_in: 1800 })
     if (account && bearer === 'access_' + account.uuid && !upstream.denied) {
-      if (url.pathname === '/v1/me') return reply(account)
-      if (url.pathname === '/v1/me/short-lived-tokens')
+      if (url.pathname === '/me') return reply(account)
+      if (url.pathname === '/me/short-lived-tokens')
         return reply({ slt: 'slt_' + input.app_id + '_' + account.uuid, app_id: input.app_id, expires_at: new Date(Date.now() + 120000) })
     }
-    if (url.pathname === '/v1/session' && account && req.headers['idempotency-key'])
+    if (url.pathname === '/session' && account && req.headers['idempotency-key'])
       return reply({ session_token: 'ting_' + account.uuid, identity: account })
     if (account && bearer === 'ting_' + account.uuid && !upstream.revoked) {
-      if (url.pathname === '/v1/me') return reply({ ...account, authenticated: true })
+      if (url.pathname === '/me') return reply({ ...account, authenticated: true })
       const owned = upstream.items.filter(item => item.for === account.uuid)
-      if (url.pathname === '/v1/inbox') return reply({ items: owned, next_cursor: 'cur_abc' })
-      const record = owned.find(item => url.pathname === '/v1/inbox/' + item.id)
+      if (url.pathname === '/inbox') return reply({ items: owned, next_cursor: 'cur_abc' })
+      const record = owned.find(item => url.pathname === '/inbox/' + item.id)
       if (record) return reply(record)
       return reply({}, 404)
     }
@@ -192,7 +192,7 @@ test('authenticated discovery, guide, one-time CLI sign-in and app SLTs', async 
   assert.equal(resource.contents[0].text, (await call('silicon_guide')).content[0].text)
   const identity = (await call('silicon_whoami')).content[0].text
   assert.deepEqual(JSON.parse(identity), scout)
-  assert.equal(upstream.calls.filter(x => x.path === '/v1/session').length, 0)
+  assert.equal(upstream.calls.filter(x => x.path === '/session').length, 0)
   const issued = await call('silicon_slt')
   assert.doesNotMatch(JSON.stringify(issued), /stk-|access_|refresh_secret/)
   const { slt } = JSON.parse(issued.content[0].text)
@@ -221,7 +221,7 @@ test('Ting ownership, pagination and untrusted input', async t => {
   assert.equal((await call('ting_get', { id }, helper)).isError, true)
   await call('ting_get', { id: '../me' })
   await call('ting_inbox', { limit: 101 })
-  assert.equal(upstream.calls.filter(c => c.path.startsWith('/v1/inbox')).length, 3)
+  assert.equal(upstream.calls.filter(c => c.path.startsWith('/inbox')).length, 3)
 })
 
 test('verified webhooks isolate accounts, filter DM receipts, rotate keys, survive restart and stop', async t => {
@@ -338,7 +338,7 @@ test('Ting revocation stops new webhook deliveries', async t => {
   upstream.revoked = true
   const socket = sockets.get(scout.uuid)
   socket.sendFrame({ op: 'tings', tings: [message(scout)] })
-  await eventually(() => upstream.calls.some(c => c.path === '/v1/me' && c.bearer?.startsWith('ting_')))
+  await eventually(() => upstream.calls.some(c => c.path === '/me' && c.bearer?.startsWith('ting_')))
   socket.sendFrame({ op: 'paused', reason: 'session_expired' })
   await eventually(() => !sockets.has(scout.uuid))
   await delay(30)
@@ -400,6 +400,12 @@ test('answers only to its own address, and hands out its own addresses', async t
     assert.equal(status, 200)
     assert.deepEqual(JSON.parse(text), { status: 'ok', version: packageVersion, commit: 'unknown' })
   }
+  const health = await as('10.0.0.7:8080', '/health')
+  assert.equal(health.status, 200)
+  const metrics = JSON.parse(health.text)
+  assert.equal(metrics.service, 'silicon-core-mcp')
+  assert.equal(typeof metrics.requests_total, 'number')
+  assert.equal(typeof metrics.process.pid, 'number')
   const helper = (await as('core.example', '/login.py')).text
   assert.ok(helper.includes('CORE = "https://core.example"') && helper.includes(`ACCOUNTS = "${service}"`))
   assert.ok((await as('core.example', '/')).text.includes('curl -fsS https://core.example/login.py'))
