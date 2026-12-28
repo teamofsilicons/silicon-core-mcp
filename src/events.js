@@ -58,7 +58,7 @@ async function publish(handle, uuid, sessionId, frame) {
 function receive(api, uuid, token, handle, revoked) {
   let socket, reconnect, stopped = false, failures = 0
   let ready = Promise.withResolvers()
-  const url = new URL('/ws?protocol=v1', api.ting)
+  const url = new URL('/v1/ws?protocol=v1', api.ting)
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
 
   function connect() {
