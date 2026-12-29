@@ -7,7 +7,7 @@ import { createServer } from 'node:https'
 
 const account = { id: 'si:scout', uuid: '3f0c5a52-6d0b-4c7e-9a41-0d6a1a3c2b10', display_name: 'Scout', kind: 'silicon' }
 const state = { logins: 0, callbacks: [], slow: 0 }
-const watchers = new Map()
+const watchers = new Map(), inbox = []
 
 async function read(req) {
   let text = ''
@@ -37,6 +37,7 @@ const server = createServer(tls, async (req, res) => {
     return reply({ slt: 'slt_1', app_id: JSON.parse(text).app_id, expires_at: new Date(Date.now() + 120_000) })
   if (at === 'backend.ting.teamofsilicons.com/v1/session') return reply({ session_token: 'ting', identity: account })
   if (at === 'backend.ting.teamofsilicons.com/v1/me' && bearer === 'Bearer ting') return reply({ ...account, authenticated: true })
+  if (at.startsWith('backend.ting.teamofsilicons.com/v1/inbox?') && bearer === 'Bearer ting') return reply({ items: inbox })
   reply({}, 401)
 })
 
@@ -78,6 +79,7 @@ plain(async (req, res) => {
   if (req.url === '/ting') {
     const ting = { id: 'msg_' + randomUUID(), for: account.uuid, type: 'dm.syncChanged', created_at: new Date().toISOString(),
       silent: false, read: false, data: { event: 'message.created', text: JSON.parse(text).text }, metadata: {} }
+    inbox.unshift(ting)
     for (const [session_id, socket] of watchers) socket.write(frame({ op: 'tings', session_id, tings: [ting] }))
     return res.end(JSON.stringify(ting))
   }

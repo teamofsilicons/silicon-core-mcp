@@ -21,6 +21,7 @@ export async function migrate(db) {
       services text NOT NULL, id text NOT NULL, payload bytea NOT NULL, PRIMARY KEY (services, id));
     CREATE TABLE IF NOT EXISTS tickets (
       id bytea PRIMARY KEY, payload bytea NOT NULL, expires_at timestamptz NOT NULL);
+    CREATE TABLE IF NOT EXISTS moments (services text PRIMARY KEY, at timestamptz NOT NULL);
     COMMIT`)
 }
 
@@ -50,37 +51,79 @@ export class Vault {
 }
 
 // The SDK owns the subscription lifecycle. The receiver credential is saved in the same row.
+// Only one copy of the service runs, so it reads from memory. Postgres is changed first, and keeps the records for the next start.
 export class Subscriptions {
+  #records = new Map()
+  #turns = new Map()
+
   constructor(db, vault, services, sessionFor) {
     Object.assign(this, { db, vault, services, sessionFor })
+  }
+
+  async load() {
+    const { rows } = await this.db.query('SELECT id, payload FROM subscriptions WHERE services = $1', [this.services])
+    for (const { id, payload } of rows) this.#records.set(id, this.vault.open(id, payload))
+  }
+
+  // Changes of one subscription wait for each other, so memory and Postgres see them in the same order.
+  #turn(id, change) {
+    const turn = (this.#turns.get(id) ?? Promise.resolve()).then(change)
+    const settled = turn.catch(() => {}).then(() => { if (this.#turns.get(id) === settled) this.#turns.delete(id) })
+    this.#turns.set(id, settled)
+    return turn
+  }
+
+  async #remove(id) {
+    const { rowCount } = await this.db.query(
+      'DELETE FROM subscriptions WHERE services = $1 AND id = $2', [this.services, id])
+    return this.#records.delete(id) || rowCount > 0
   }
 
   async put(record) {
     const session = this.sessionFor(record.principal)
     if (!session) throw new Error('No active Ting receiver')
-    await this.db.query(`INSERT INTO subscriptions (services, id, payload) VALUES ($1, $2, $3)
-      ON CONFLICT (services, id) DO UPDATE SET payload = excluded.payload`,
-    [this.services, record.id, this.vault.seal(record.id, { ...record, session })])
+    const { id } = record
+    const saved = { ...record, session }
+    try {
+      await this.#turn(id, async () => {
+        await this.db.query(`INSERT INTO subscriptions (services, id, payload) VALUES ($1, $2, $3)
+          ON CONFLICT (services, id) DO UPDATE SET payload = excluded.payload`, [this.services, id, this.vault.seal(id, saved)])
+        this.#records.set(id, saved)
+      })
+    } catch (error) {
+      // When only the answer got lost, a new row is there although the host hears of an error. It must not come back at the next start.
+      this.#turn(id, () => this.#records.has(id) || this.#remove(id)).catch(() => {})
+      throw error
+    }
   }
 
   async get(id) {
-    const { rows: [row] } = await this.db.query(
-      'SELECT payload FROM subscriptions WHERE services = $1 AND id = $2', [this.services, id])
-    if (row) return this.vault.open(id, row.payload)
+    return this.#records.get(id)
   }
 
-  async delete(id) {
-    const { rowCount } = await this.db.query(
-      'DELETE FROM subscriptions WHERE services = $1 AND id = $2', [this.services, id])
-    return rowCount > 0
+  delete(id) {
+    return this.#turn(id, () => this.#remove(id))
   }
 
   async *listByName(name) {
-    const { rows } = await this.db.query('SELECT id, payload FROM subscriptions WHERE services = $1', [this.services])
-    for (const { id, payload } of rows) {
-      const record = this.vault.open(id, payload)
-      if (record.name === name) yield record
-    }
+    for (const record of this.#records.values()) if (record.name === name) yield record
+  }
+}
+
+// Until when every agent was connected to Ting, so the next start knows from when on Tings are missing. One row, and nothing else in it.
+export class Moment {
+  constructor(db, services) {
+    Object.assign(this, { db, services })
+  }
+
+  async read() {
+    const { rows: [row] } = await this.db.query('SELECT at FROM moments WHERE services = $1', [this.services])
+    return row?.at.getTime()
+  }
+
+  async save(at) {
+    await this.db.query(`INSERT INTO moments (services, at) VALUES ($1, $2)
+      ON CONFLICT (services) DO UPDATE SET at = excluded.at`, [this.services, new Date(at)])
   }
 }
 

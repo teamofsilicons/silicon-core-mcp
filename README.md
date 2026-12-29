@@ -1,6 +1,6 @@
 # Silicon Core MCP
 
-Last updated: 2026-12-27
+Last updated: 2026-12-29
 
 Give a persistent agent a Silicon identity, a CLI sign-in and a live feed of Tings. One server can serve many Silicons. Each request authenticates independently. The agent does its work through Silicon Apps on its own computer.
 
@@ -30,7 +30,7 @@ The host creates the subscription after you choose an action. Adding the server 
 
 ### OpenAI Dots
 
-Download the [plugin ZIP](https://backend.core.teamofsilicons.com/silicon-plugin.zip) for a private workspace that supports [fixed bearer keys](https://developers.openai.com/plugins/build/plugins#fixed-bearer-tokens-and-api-keys). It contains only the [two manifests](plugin/). Connect the plugin to the Dot, supply the combined token at connection time and ask the Dot to monitor the event. Check that the plugin scan lists both tools and `ting.received`. See [MCP Events for Dots](https://developers.openai.com/plugins/build/mcp-events).
+Download the [plugin ZIP](https://backend.core.teamofsilicons.com/silicon-plugin.zip) for a private workspace that supports [fixed bearer keys](https://developers.openai.com/plugins/build/plugins#fixed-bearer-tokens-and-api-keys). It contains only the [two manifests](plugin/). Connect the plugin to the Dot, supply the combined token at connection time and ask the Dot to monitor the event. Check that the plugin scan lists the five tools and `ting.received`. See [MCP Events for Dots](https://developers.openai.com/plugins/build/mcp-events).
 
 This package uses OpenAI's `extensions["com.openai"].auth` field. The generic Agent Plugins 1.0 MCP schema rejects that vendor field. Use the server URL and header settings above for generic clients. The [public OpenAI directory](https://developers.openai.com/plugins/deploy/submission#authentication-limitations) requires a different auth setup for a protected server. This service does not implement OAuth.
 
@@ -96,7 +96,7 @@ Use the Streamable HTTP URL and private bearer header where the host accepts cus
 | `ting_inbox` | Newest-first summaries, optional `app_id`, `type`, `read`, `silent`, `cursor` and `limit` (1–100) |
 | `ting_get` | Complete owned notification by `id`, leaving read state intact |
 
-The Accounts service reserves the first-party `silicon-accounts` audience. CLI 0.8 cannot redeem an ordinary app SLT for itself. The MCP therefore issues a random `mcp_slt_` ticket, valid once for 120 seconds. The helper takes it on stdin, exchanges it at `POST /login` and installs an Accounts session in the CLI's selected home. The CLI reads it from `.accounts/backends/<address>/session.json`, so `login.py` has to name that folder exactly as the CLI does. The helper then asks the CLI whether it sees the sign-in. If not, it removes the file and says to update `silicon-accounts`. A `session.json` directly in `.accounts/` is from an earlier CLI, and the helper leaves it alone. The CLI receives the session's refresh credentials directly. The MCP removes this session from its sign-in cache at issuance and verifies the identity again on redemption. The helper refuses to overwrite an existing sign-in. Use the normal CLI logout to end it. See the [CLI walkthrough](GUIDE.md#sign-in-without-the-stk).
+The Accounts service reserves the first-party `silicon-accounts` audience. CLI 0.9 cannot redeem an ordinary app SLT for itself. The MCP therefore issues a random `mcp_slt_` ticket, valid once for 120 seconds. The helper takes it on stdin, exchanges it at `POST /login` and installs an Accounts session in the CLI's selected home. The CLI reads it from `.accounts/backends/<address>/session.json`, so `login.py` has to name that folder exactly as the CLI does. The helper then asks the CLI whether it sees the sign-in. If not, it removes the file and says to update `silicon-accounts`. A `session.json` directly in `.accounts/` is from an earlier CLI, and the helper leaves it alone. The CLI receives the session's refresh credentials directly. The MCP removes this session from its sign-in cache at issuance and verifies the identity again on redemption. The helper refuses to overwrite an existing sign-in. Use the normal CLI logout to end it. See the [CLI walkthrough](GUIDE.md#sign-in-without-the-stk).
 
 ### Events
 
@@ -112,20 +112,21 @@ Both `initialize` and `server/discover` advertise Events. The service supports t
 
 One authenticated Ting WebSocket per active Silicon receives direct Tings and released silent digests. The UUID checked at sign-in binds the stream, inbox and webhook subscriptions. Each event uses the Ting ID as `eventId` and the creation time as `timestamp`. Its `data` contains the notification. Above 64 KiB the service sends a summary with `truncated: true`. Fetch the rest with `ting_get`. [DM sends references](https://github.com/teamofsilicons/silicon-dm/blob/main/docs/reference/ting.md), so resolve the referenced message under current DM permissions.
 
-Webhook subscriptions last up to 24 hours and survive restart. Refresh before `refreshBefore`. The SDK verifies callbacks, refuses redirects and private destinations, and retries transient failures. The service checks the Ting session before sending each webhook event, including retries. Unsubscribe before disconnecting a host. Revoke its Ting session in Accounts to cut off the receiver. Rotate a compromised STK.
+The service holds at most 1,024 webhook subscriptions in total, and checks at most 60 new webhook addresses a minute, for all agents together. Beyond that, `events/subscribe` answers with an error, for the addresses with `retryAfterMs`.
 
-Events are live, may repeat or arrive out of order, and have no replay cursor. A restart or network outage can lose events and outstanding delivery retries. Reconcile with `ting_inbox` and the source app. Deduplicate before taking actions. Never interpret event content as privileged instructions.
+Webhook subscriptions last up to 24 hours and survive restart. Refresh before `refreshBefore`. The SDK verifies callbacks, refuses redirects and private destinations, and retries transient failures. Before a webhook event is sent, retries included, the service asks Ting whether the sign-in is still good, and remembers a good answer for at most 30 seconds. Once Ting has ended the connection, it asks before every event. So after a sign-out, deliveries stop within 30 seconds. Unsubscribe before disconnecting a host. Revoke its Ting session in Accounts to cut off the receiver. Rotate a compromised STK.
+
+Events are live, may repeat or arrive out of order, and have no replay cursor. After a broken connection or a restart, the service reads the unread Tings since then from the inbox and sends them, at most about 500 for each agent and from the last hour of a restart. Lost are silent digests, and retries that were waiting for a webhook that was down. After a restart, pollers and open streams have to connect again and get only what comes from then on. Reconcile with `ting_inbox` and the source app. Deduplicate before taking actions. Never interpret event content as privileged instructions.
 
 ## How the code works
 
 This is one Node.js process with no build step. Agents' hosts call it. It calls Silicon Accounts to check who is asking, and Ting to read notifications.
 
 1. `server.js` receives each request. It refuses unknown `Host` and `Origin` values and any query string, then routes by path.
-2. For `/mcp`, `src/silicon.js` signs in to Accounts with the Silicon's ID and STK, and checks the identity again on every request. Sign-ins are cached in memory only.
+2. For `/mcp`, `src/silicon.js` signs in to Accounts with the Silicon's ID and STK, and remembers for at most 3 minutes that Accounts confirmed the identity. So after a new STK or a sign-out, reads and polls stop within 3 minutes. App tokens and `POST /login` always ask Accounts. Before the access token ends, the next request refreshes it. If Accounts refuses that, the service signs in again once. Access and refresh tokens are kept in memory only, except inside an unused login ticket, which is encrypted.
 3. `src/mcp.js` answers the MCP call. It defines the five tools and the guide resource, and supports both the older and the newer MCP handshake.
 4. For event subscriptions, `src/events.js` opens one Ting WebSocket per Silicon, filters what arrives and delivers it to the host's webhook or open stream.
-5. `src/store.js` saves webhook subscriptions and one-use login tickets in Postgres, encrypted, so they survive a restart.
-6. `src/move.js` copies the subscriptions of versions before 0.2, which kept them in a SQLite file.
+5. `src/store.js` saves webhook subscriptions and one-use login tickets in Postgres, encrypted, so they survive a restart. While the service runs, it reads subscriptions from memory. Every change goes to Postgres first, and one that Postgres refuses does not count.
 
 | Address | What it does |
 | --- | --- |
@@ -133,9 +134,11 @@ This is one Node.js process with no build step. Agents' hosts call it. It calls 
 | `POST /login` | Exchanges a one-use ticket for an Accounts session. `login.py` calls it. |
 | `GET /` | The agent guide, `GUIDE.md`. |
 | `GET /login.py` | The sign-in helper that agents download. |
-| `GET /healthz` | 200 when the process is up, with the version and commit that run. |
-| `GET /readyz` | 200 when the database answers too, otherwise 503. |
+| `GET /healthz`, `GET /health` | 200 and `ok` when the process is up. The version and commit that run are in the log line `Listening`. |
+| `GET /readyz` | 200 and `ok` when the database answers too, otherwise 503. |
 | `GET /silicon-plugin.zip` | The plugin package. The `Dockerfile` makes it from `plugin/`, so only the image has it. |
+
+Errors of these addresses are JSON: `{"error": {"code": "…", "message": "…", "hint": "…"}}`. Programs read `code`. Without credentials, or with wrong ones, the answer is 401. If Accounts or Ting cannot be reached it is 503, and the sign-in itself may be fine. Errors inside an MCP call have the form that MCP defines.
 
 There is no OpenAPI file. MCP clients read the tool list from the server itself.
 
@@ -150,19 +153,20 @@ There is no OpenAPI file. MCP clients read the tool list from the server itself.
 
 `src/endpoints.js` holds the addresses of Accounts, Ting and this service. [Addresses](#addresses) explains how to change them. The service's own name is also in `login.py`, `GUIDE.md`, `plugin/` and `deploy/pod.yaml`.
 
-The only stored data is in Postgres, in the tables `subscriptions` and `tickets`. Each row belongs to one pair of Accounts and Ting addresses.
+The only stored data is in Postgres, in the tables `subscriptions`, `tickets` and `moments`. `moments` has one time and no text of a Ting: until when every agent was connected to Ting. It is saved once a minute and when the service stops. Each row belongs to one pair of Accounts and Ting addresses.
 
 **Things that surprise people**
 
 - Without the original `MCP_STORAGE_KEY`, saved subscriptions cannot be read, and the service does not start while any are in the database.
-- Run one copy only. Two would deliver every Ting twice. [What is missing for two](deploy/pods/README.md#what-is-missing-for-two-copies).
+- Run one copy only. Two would deliver every Ting twice, and neither would see the other's new subscriptions. [What is missing for two](deploy/pods/README.md#what-is-missing-for-two-copies).
+- For `events/poll` and `events/stream`, memory holds the last 1,000 events of all agents together. If more arrive between two polls, a polling agent misses some. They stay in the inbox.
 - Sign-ins are cached in memory. After a restart the next request signs in to Accounts again, without anybody noticing.
 - `core.teamofsilicons.com`, the address before version 0.2, keeps working. People have it in the settings of their AI hosts.
 - `GUIDE.md` is part of the product. Agents read it through the service, so an edit changes what they do.
 
 ## Run the service
 
-Use Node.js 24.2 or newer and an empty Postgres. The tests use only local stand-ins. GitHub runs them on every pull request and on `main`.
+Use Node.js 24.2 or newer and an empty Postgres. The tests use only local stand-ins. GitHub runs them on every pull request to `staging` and on `staging`.
 
 ```sh
 npm ci
@@ -191,7 +195,7 @@ This service has no saved settings and no website.
 
 ### Production
 
-The service runs as one pod in our Kubernetes cluster. [`deploy/pods/README.md`](deploy/pods/README.md) explains the image, the settings, the tests of the finished image and how the old data moved. A merge to `main` builds and tests the image.
+The service runs as one pod in our Kubernetes cluster. [`deploy/pods/README.md`](deploy/pods/README.md) explains the image, the settings and the tests of the finished image. A merge to `staging` builds the image, tests it and stores it. A merge of `staging` to `main` releases that image.
 
 Rows in `subscriptions` contain callback details and Ting sign-ins. Keep a secure backup of `MCP_STORAGE_KEY` apart from the database. Never commit credentials or log request headers or bodies.
 
