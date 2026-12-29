@@ -59,7 +59,7 @@ export async function createApp({ urls = defaults, db, vault, sender }) {
   // /healthz: the program runs. /readyz: its database answers too. Health checks come with any Host header.
   async function health(path, res) {
     const ok = path === '/healthz' || (!stopping && await db.query({
-      text: 'SELECT (SELECT count(*) FROM subscriptions WHERE false) + (SELECT count(*) FROM tickets WHERE false)', query_timeout: 3000,
+      text: 'SELECT (SELECT count(*) FROM subscriptions WHERE false) + (SELECT count(*) FROM tickets WHERE false) + (SELECT count(*) FROM moments WHERE false)', query_timeout: 3000,
     }).then(() => true, () => false))
     res.writeHead(ok ? 200 : 503, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify({ status: ok ? 'ok' : 'unavailable', ...release }))
@@ -84,7 +84,7 @@ export async function createApp({ urls = defaults, db, vault, sender }) {
 
   return {
     http, restored: events.restored,
-    // Finishes what is running, then ends open event streams, so their hosts connect again. Takes at most 23 seconds.
+    // Finishes what is running, then ends open event streams, so their hosts connect again. Takes at most 24 seconds.
     async close() {
       stopping = true
       const closed = new Promise(done => http.close(done))

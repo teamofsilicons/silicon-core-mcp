@@ -21,8 +21,8 @@ A subscription ends 24 hours after its host last renewed it. Those that ran out 
 | `outside` | Health checks work under any name, the rest only under the new and the old address. Without a sign-in the answer is 401 |
 | `subscribe` | A Ting arrives once at the webhook, with the right signature |
 | `crowd` | 300 calls, 30 at a time |
-| stop, start, `restored` | The subscription delivers without a new sign-in. A login ticket from before the stop works once |
-| kill, start, `again` | The same after a crash |
+| stop, `missed`, start, `restored` | A Ting from the time without the service arrives. The subscription delivers without a new sign-in. A login ticket from before the stop works once |
+| kill, `missed`, start, `again`, `caught-up` | The same after a crash |
 | `running` | A request that runs while the copy is told to stop still gets its answer |
 | `no-database` | `/readyz` says 503 and `/healthz` stays 200 until the database is back. Then everything works again |
 
@@ -34,6 +34,6 @@ Until then `pod.yaml` has `update: stop_first`: the old copy stops, then the new
 
 ## What surprises people
 
-- **Tings during an update.** Events are live and are not repeated, so a Ting from the seconds between two copies does not reach the webhook. It stays in the inbox, and the guide tells agents to look there after an interruption.
+- **Tings during an update.** A Ting from the seconds between two copies reaches the webhook when the new copy has started: it reads the inbox back to the moment the old one saved when it stopped. After a crash that moment is up to a minute old, so some Tings arrive twice. Silent digests, and retries that were waiting for a webhook that was down, are lost.
 - **Host names.** `/healthz` and `/readyz` answer under every name, because Kubernetes asks with the address of the pod. Everything else answers 403 under a name that is not ours.
 - **Webhooks go to the internet.** The service refuses private addresses, so the pod needs the normal way out.

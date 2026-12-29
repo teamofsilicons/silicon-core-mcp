@@ -168,6 +168,11 @@ export class Silicon {
     }
   }
 
+  // What a connection would have brought: unread and not silent, newest first.
+  history(token, cursor) {
+    return request(this.ting + '/v1/inbox?' + new URLSearchParams({ read: false, silent: false, limit: 100, ...cursor && { cursor } }), token)
+  }
+
   async checkTing(uuid, token) {
     const me = await request(this.ting + '/v1/me', token)
     if (!me.authenticated || me.kind !== 'silicon' || me.uuid !== uuid) throw new ServiceError(401)

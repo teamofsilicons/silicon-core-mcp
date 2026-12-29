@@ -21,6 +21,7 @@ export async function migrate(db) {
       services text NOT NULL, id text NOT NULL, payload bytea NOT NULL, PRIMARY KEY (services, id));
     CREATE TABLE IF NOT EXISTS tickets (
       id bytea PRIMARY KEY, payload bytea NOT NULL, expires_at timestamptz NOT NULL);
+    CREATE TABLE IF NOT EXISTS moments (services text PRIMARY KEY, at timestamptz NOT NULL);
     COMMIT`)
 }
 
@@ -106,6 +107,23 @@ export class Subscriptions {
 
   async *listByName(name) {
     for (const record of this.#records.values()) if (record.name === name) yield record
+  }
+}
+
+// Until when every agent was connected to Ting, so the next start knows from when on Tings are missing. One row, and nothing else in it.
+export class Moment {
+  constructor(db, services) {
+    Object.assign(this, { db, services })
+  }
+
+  async read() {
+    const { rows: [row] } = await this.db.query('SELECT at FROM moments WHERE services = $1', [this.services])
+    return row?.at.getTime()
+  }
+
+  async save(at) {
+    await this.db.query(`INSERT INTO moments (services, at) VALUES ($1, $2)
+      ON CONFLICT (services) DO UPDATE SET at = excluded.at`, [this.services, new Date(at)])
   }
 }
 

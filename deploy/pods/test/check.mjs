@@ -56,6 +56,7 @@ async function delivery(text) {
   assert.equal((await arrived()).length, 1)
   return headers['x-mcp-subscription-id']
 }
+const reached = async id => (await standIns('/state')).callbacks.some(c => c.headers['webhook-id'] === id)
 const save = (name, value) => writeFileSync('/state/' + name, JSON.stringify(value))
 const saved = name => JSON.parse(readFileSync('/state/' + name))
 
@@ -92,13 +93,23 @@ const steps = {
     save('subscription', id)
     save('ticket', (await tool('silicon_slt')).slt)
   },
+  // The service is away. This Ting is only in the inbox.
+  async missed() {
+    const { id } = await standIns('/ting', JSON.stringify({ text: 'while away' }))
+    assert.equal(await reached(id), false)
+    save('missed', id)
+  },
   // Nobody signs in again: the subscription works by itself after the start, and so does the ticket from before.
   async restored() {
+    await steps['caught-up']()
     assert.equal(await delivery('after the restart'), saved('subscription'))
     assert.equal((await standIns('/state')).logins, saved('logins'))
     const body = saved('ticket')
     const answers = await Promise.all([1, 2].map(() => core('POST', '/login', { body })))
     assert.deepEqual(answers.map(a => a.status).sort(), [200, 401])
+  },
+  async 'caught-up'() {
+    await until(() => reached(saved('missed')), 'the Ting from the time without the service')
   },
   async again() {
     assert.equal(await delivery('again'), saved('subscription'))

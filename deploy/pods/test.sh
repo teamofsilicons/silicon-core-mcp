@@ -85,13 +85,16 @@ step crowd
 echo "     memory: $(docker stats --no-stream --format '{{.MemUsage}}' "$name-core"), highest $(cat "/sys/fs/cgroup/system.slice/docker-$(docker inspect -f '{{.Id}}' "$name-core").scope/memory.peak" 2>/dev/null || echo unknown) bytes"
 stop
 
+step missed
 start
 step restored
 docker kill "$name-core" >/dev/null
 docker rm "$name-core" >/dev/null
 echo "ok   killed"
+step missed
 start
 step again
+step caught-up
 
 step running &
 for _ in $(seq 100); do [ -e "$work/state/running" ] && break; sleep 0.1; done

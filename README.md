@@ -114,7 +114,7 @@ One authenticated Ting WebSocket per active Silicon receives direct Tings and re
 
 Webhook subscriptions last up to 24 hours and survive restart. Refresh before `refreshBefore`. The SDK verifies callbacks, refuses redirects and private destinations, and retries transient failures. Before a webhook event is sent, retries included, the service asks Ting whether the sign-in is still good, and remembers a good answer for at most 30 seconds. Once Ting has ended the connection, it asks before every event. So after a sign-out, deliveries stop within 30 seconds. Unsubscribe before disconnecting a host. Revoke its Ting session in Accounts to cut off the receiver. Rotate a compromised STK.
 
-Events are live, may repeat or arrive out of order, and have no replay cursor. A restart or network outage can lose events and outstanding delivery retries. Reconcile with `ting_inbox` and the source app. Deduplicate before taking actions. Never interpret event content as privileged instructions.
+Events are live, may repeat or arrive out of order, and have no replay cursor. After a broken connection or a restart, the service reads the unread Tings since then from the inbox and sends them, at most about 500 for each agent and from the last hour of a restart. Lost are silent digests, and retries that were waiting for a webhook that was down. After a restart, pollers and open streams have to connect again and get only what comes from then on. Reconcile with `ting_inbox` and the source app. Deduplicate before taking actions. Never interpret event content as privileged instructions.
 
 ## How the code works
 
@@ -149,7 +149,7 @@ There is no OpenAPI file. MCP clients read the tool list from the server itself.
 
 `src/endpoints.js` holds the addresses of Accounts, Ting and this service. [Addresses](#addresses) explains how to change them. The service's own name is also in `login.py`, `GUIDE.md`, `plugin/` and `deploy/pod.yaml`.
 
-The only stored data is in Postgres, in the tables `subscriptions` and `tickets`. Each row belongs to one pair of Accounts and Ting addresses.
+The only stored data is in Postgres, in the tables `subscriptions`, `tickets` and `moments`. `moments` has one time and no text of a Ting: until when every agent was connected to Ting. It is saved once a minute and when the service stops. Each row belongs to one pair of Accounts and Ting addresses.
 
 **Things that surprise people**
 

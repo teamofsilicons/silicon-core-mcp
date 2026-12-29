@@ -51,7 +51,7 @@ async function listen(server) {
 async function fixture(t, { realSender = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'silicon-core-mcp-'))
   const vault = new Vault(randomBytes(32))
-  const upstream = { calls: [], revoked: false, readOnly: false, denied: false, items: [message(scout)] }
+  const upstream = { calls: [], revoked: false, readOnly: false, denied: false, items: [{ ...message(scout), created_at: '2026-01-01T00:00:00Z' }] }
   const mock = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost')
     let data = ''
@@ -76,7 +76,12 @@ async function fixture(t, { realSender = false } = {}) {
       return reply({ session_token: 'ting_' + account.uuid, identity: account })
     if (account && bearer === 'ting_' + account.uuid && ![true, account.uuid].includes(upstream.revoked)) {
       if (url.pathname === '/v1/me') return reply({ ...account, authenticated: true })
+      if (url.pathname === '/v1/inbox' && upstream.inboxDown) {
+        upstream.inboxDown = 'asked'
+        return reply({}, 503)
+      }
       const owned = upstream.items.filter(item => item.for === account.uuid)
+      if (url.pathname === '/v1/inbox' && url.searchParams.get('cursor') === 'cur_abc') return reply({ items: [] })
       if (url.pathname === '/v1/inbox') return reply({ items: owned, next_cursor: 'cur_abc' })
       const record = owned.find(item => url.pathname === '/v1/inbox/' + item.id)
       if (record) return reply(record)
@@ -135,19 +140,23 @@ async function fixture(t, { realSender = false } = {}) {
     },
   }
   let app, base
-  async function restart() {
-    await app?.close()
+  const moment = () => db.query('SELECT * FROM moments WHERE services = $1', [services(urls)]).then(r => r.rows[0])
+  async function start() {
     app = await createApp({ urls, db: database, vault, sender: realSender ? undefined : sender })
     base = await listen(app.http)
+  }
+  async function restart() {
+    await app.close()
+    await start()
   }
   t.after(async () => {
     await app.close()
     globalThis.WebSocket = OriginalSocket
     mock.close()
     rmSync(dir, { recursive: true })
-    await db.query('DELETE FROM subscriptions WHERE services = $1', [services(urls)])
+    for (const table of ['subscriptions', 'moments']) await db.query(`DELETE FROM ${table} WHERE services = $1`, [services(urls)])
   })
-  await restart()
+  await start()
 
   const request = (path, body, headers = {}) => fetch(base + path, {
     method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body,
@@ -168,7 +177,7 @@ async function fixture(t, { realSender = false } = {}) {
     return body.error ? { error: body.error, status: response.status } : body.result
   }
   const call = (name, args, who) => rpc('tools/call', { name, arguments: args }, who)
-  return { rpc, call, sockets, request, upstream, restart, stop: () => app.close(), callbacks, stored, dir, service, address: () => base }
+  return { rpc, call, sockets, request, upstream, start, restart, moment, stop: () => app.close(), callbacks, stored, dir, service, address: () => base }
 }
 
 async function eventually(check) {
@@ -520,6 +529,91 @@ test('a dropped Ting socket reconnects and resumes the same subscription', async
   assert.equal(callbacks[1].headers['X-MCP-Subscription-Id'], sub.id)
   assert.equal(callbacks[1].value.eventId, ting.id)
   verify(callbacks[1])
+})
+
+// A Ting that comes while nobody is connected is only in the inbox, newest first.
+const missed = (upstream, who, data = {}) => {
+  const ting = message(who)
+  Object.assign(ting.data, data)
+  upstream.items.unshift(ting)
+  return ting
+}
+
+test('Tings from a break of the connection arrive once, the oldest first', async t => {
+  const { rpc, upstream, callbacks, sockets } = await fixture(t)
+  await rpc('events/subscribe', subscription)
+  await rpc('events/subscribe', subscription, helper)
+  const socket = sockets.get(scout.uuid)
+  const live = missed(upstream, scout)
+  socket.sendFrame({ op: 'tings', tings: [live] })
+  await eventually(() => arrived(callbacks, live))
+  socket.close()
+  const tings = [missed(upstream, scout), missed(upstream, scout), missed(upstream, scout)]
+  const quiet = missed(upstream, scout)
+  quiet.silent = true
+  await eventually(() => arrived(callbacks, tings[2]))
+  // Ting can also send one of them over the new connection.
+  sockets.get(scout.uuid).sendFrame({ op: 'tings', tings: [tings[2]] })
+  await delay(50)
+  assert.deepEqual(callbacks.map(c => c.value.eventId).filter(Boolean), [live, ...tings].map(ting => ting.id))
+  assert.ok(callbacks.every(c => c.value.data?.for !== helper.uuid))
+})
+
+test('a break is caught up even when Ting does not answer at first', { timeout: 10_000 }, async t => {
+  const { rpc, upstream, callbacks, sockets } = await fixture(t)
+  await rpc('events/subscribe', subscription)
+  upstream.inboxDown = true
+  sockets.get(scout.uuid).close()
+  const ting = missed(upstream, scout)
+  await eventually(() => upstream.inboxDown === 'asked')
+  upstream.inboxDown = false
+  for (let i = 0; i < 50 && !arrived(callbacks, ting); i++) await delay(100)
+  assert.equal(arrived(callbacks, ting), 1)
+})
+
+test('Tings from a restart arrive, and only the moment is saved', async t => {
+  const { rpc, upstream, callbacks, start, stop, moment } = await fixture(t)
+  await rpc('events/subscribe', subscription)
+  const before = Date.now()
+  await stop()
+  const row = await moment()
+  assert.deepEqual(Object.keys(row).sort(), ['at', 'services'])
+  assert.ok(row.at >= before && row.at <= Date.now())
+  const ting = missed(upstream, scout, { text: 'away' })
+  await start()
+  await eventually(() => arrived(callbacks, ting))
+  verify(callbacks.at(-1))
+  assert.equal(callbacks.at(-1).value.data.data.text, 'away')
+})
+
+test('a restart during an outage of Ting loses nothing', { timeout: 10_000 }, async t => {
+  const { rpc, upstream, callbacks, sockets, start, stop, moment } = await fixture(t)
+  await rpc('events/subscribe', subscription)
+  const connected = Date.now()
+  upstream.inboxDown = true
+  sockets.get(scout.uuid).close()
+  const ting = missed(upstream, scout)
+  await eventually(() => upstream.inboxDown === 'asked')
+  await stop()
+  assert.ok((await moment()).at <= connected)
+  upstream.inboxDown = false
+  await start()
+  await eventually(() => arrived(callbacks, ting))
+})
+
+test('nothing arrives at an agent that signed out while the service was away', async t => {
+  const { rpc, upstream, callbacks, start, stop, stored } = await fixture(t)
+  await rpc('events/subscribe', subscription)
+  await rpc('events/subscribe', subscription, helper)
+  await stop()
+  upstream.revoked = scout.uuid
+  const [gone, stays] = [missed(upstream, scout), missed(upstream, helper)]
+  await start()
+  await eventually(() => arrived(callbacks, stays))
+  for (let i = 0; i < 50 && (await stored()).length > 1; i++) await delay(10)
+  assert.equal((await stored()).length, 1)
+  await delay(50)
+  assert.equal(arrived(callbacks, gone), 0)
 })
 
 test('addresses: flag, then environment, then default, and https only', () => {
