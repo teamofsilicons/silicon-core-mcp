@@ -52,7 +52,7 @@ export class Silicon {
     const key = createHash('sha256').update(id + ':' + stk).digest('hex')
     let login = this.#logins.get(key)
     if (!login) {
-      login = request(this.accounts + '/silicons/login', null, {
+      login = request(this.accounts + '/v1/silicons/login', null, {
         id, stk, client_label: 'Silicon Core MCP / Accounts CLI',
       }).then(tokens => {
         const account = profile.parse(tokens.account)
@@ -70,7 +70,7 @@ export class Silicon {
     try {
       session = await login
       const access = session.tokens.access_token
-      const me = profile.parse(await request(this.accounts + '/me', access))
+      const me = profile.parse(await request(this.accounts + '/v1/me', access))
       if (me.uuid !== session.account.uuid || me.id !== id) throw new ServiceError(401)
       return {
         me, access,
@@ -99,7 +99,7 @@ export class Silicon {
     const session = await this.tickets.take(slt)
     if (!session) throw new ServiceError(401)
     const { account, tokens, expires, signedIn } = session
-    const me = profile.parse(await request(this.accounts + '/me', tokens.access_token))
+    const me = profile.parse(await request(this.accounts + '/v1/me', tokens.access_token))
     if (me.uuid !== account.uuid || me.id !== account.id) throw new ServiceError(401)
     // shortcut: Accounts CLI 0.8 has no first-party SLT grant, retire when it accepts one.
     return {
@@ -110,7 +110,7 @@ export class Silicon {
   }
 
   async appSlt(access, app_id) {
-    const result = await request(this.accounts + '/me/short-lived-tokens', access, { app_id })
+    const result = await request(this.accounts + '/v1/me/short-lived-tokens', access, { app_id })
     if (result.app_id !== app_id || !result.slt?.startsWith('slt_')) throw new ServiceError()
     return { app_id, slt: result.slt, expires_at: result.expires_at }
   }
@@ -118,7 +118,7 @@ export class Silicon {
   async tingSession({ me, access }) {
     if (!this.#ting.has(me.uuid)) {
       const login = this.appSlt(access, 'ting').then(async ({ slt }) => {
-        const { identity, session_token } = await request(this.ting + '/session', null, { slt },
+        const { identity, session_token } = await request(this.ting + '/v1/session', null, { slt },
           { 'Idempotency-Key': randomUUID() })
         if (identity?.kind !== 'silicon' || identity.uuid !== me.uuid || !session_token) throw new ServiceError()
         return session_token
@@ -146,16 +146,16 @@ export class Silicon {
   async inbox(auth, path) {
     const token = await this.tingSession(auth)
     try {
-      return await request(this.ting + '/inbox' + path, token)
+      return await request(this.ting + '/v1/inbox' + path, token)
     } catch (error) {
       if (error.status !== 401) throw error
       this.#ting.delete(auth.me.uuid)
-      return request(this.ting + '/inbox' + path, await this.tingSession(auth))
+      return request(this.ting + '/v1/inbox' + path, await this.tingSession(auth))
     }
   }
 
   async checkTing(uuid, token) {
-    const me = await request(this.ting + '/me', token)
+    const me = await request(this.ting + '/v1/me', token)
     if (!me.authenticated || me.kind !== 'silicon' || me.uuid !== uuid) throw new ServiceError(401)
   }
 }
