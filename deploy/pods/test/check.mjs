@@ -66,12 +66,10 @@ const steps = {
   },
   // What a stranger sees, under the new and the old name.
   async outside() {
-    for (const path of ['/healthz', '/readyz']) {
+    for (const path of ['/healthz', '/health', '/readyz']) {
       const { status, text } = await core('GET', path, { host: '10.1.2.3:8080' })
       assert.equal(status, 200)
-      const { version, commit } = JSON.parse(text)
-      assert.match(version, /^\d+\.\d+\.\d+$/)
-      if (process.env.COMMIT) assert.equal(commit, process.env.COMMIT)
+      assert.equal(text, 'ok')
     }
     for (const host of ['backend.core.teamofsilicons.com', 'core.teamofsilicons.com']) {
       const json = { headers: { 'Content-Type': 'application/json' }, body: '{"jsonrpc":"2.0","id":1,"method":"tools/list"}', host }

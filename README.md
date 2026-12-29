@@ -132,9 +132,11 @@ This is one Node.js process with no build step. Agents' hosts call it. It calls 
 | `POST /login` | Exchanges a one-use ticket for an Accounts session. `login.py` calls it. |
 | `GET /` | The agent guide, `GUIDE.md`. |
 | `GET /login.py` | The sign-in helper that agents download. |
-| `GET /healthz` | 200 when the process is up, with the version and commit that run. |
-| `GET /readyz` | 200 when the database answers too, otherwise 503. |
+| `GET /healthz`, `GET /health` | 200 and `ok` when the process is up. The version and commit that run are in the log line `Listening`. |
+| `GET /readyz` | 200 and `ok` when the database answers too, otherwise 503. |
 | `GET /silicon-plugin.zip` | The plugin package. The `Dockerfile` makes it from `plugin/`, so only the image has it. |
+
+Errors of these addresses are JSON: `{"error": {"code": "…", "message": "…", "hint": "…"}}`. Programs read `code`. Without credentials, or with wrong ones, the answer is 401. If Accounts or Ting cannot be reached it is 503, and the sign-in itself may be fine. Errors inside an MCP call have the form that MCP defines.
 
 There is no OpenAPI file. MCP clients read the tool list from the server itself.
 

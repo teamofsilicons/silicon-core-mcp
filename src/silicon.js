@@ -15,10 +15,10 @@ async function request(url, token, body, headers = {}) {
   const response = await fetch(url, {
     method: body ? 'POST' : 'GET', headers, body: JSON.stringify(body),
     redirect: 'error', signal: AbortSignal.timeout(10_000),
-  })
+  }).catch(() => { throw new ServiceError(503) })
   if (!response.ok) {
     await response.body?.cancel()
-    throw new ServiceError(response.status)
+    throw new ServiceError(response.status >= 500 ? 503 : response.status)
   }
   return response.json()
 }

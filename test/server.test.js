@@ -14,7 +14,6 @@ import { createApp } from '../server.js'
 import { defaults, endpoints, hosts } from '../src/endpoints.js'
 import { connect, migrate, services, Vault } from '../src/store.js'
 
-const { version: packageVersion } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 // An empty Postgres that these tests may fill, for example postgres://postgres:postgres@localhost:5432/postgres
 const db = connect(process.env.TEST_DATABASE_URL)
 before(async () => {
@@ -64,6 +63,8 @@ async function fixture(t, { realSender = false } = {}) {
       res.writeHead(status, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify(value))
     }
+    if (upstream.accountsSays === 'none') return res.destroy()
+    if (upstream.accountsSays) return reply({}, upstream.accountsSays)
     const account = accounts.find(a => a.id === input?.id || bearer?.endsWith(a.uuid) || input?.slt === 'slt_ting_' + a.uuid)
     if (url.pathname === '/v1/silicons/login' && account && input.stk === stk && !upstream.loginRefused) {
       upstream.refresh = { token: 'refresh_secret', uuid: account.uuid }
@@ -315,6 +316,30 @@ test('an agent signs in once and is refreshed after that', async t => {
   assert.equal(asked(upstream, '/v1/silicons/login'), 4)
   assert.doesNotMatch(lines.join(), /refresh_secret|access_/)
   assert.equal((await stored()).length, 0)
+})
+
+test('every error has a code, a message and a hint, and Accounts out of reach is 503', async t => {
+  const { request, address, upstream } = await fixture(t)
+  const headers = { Authorization: `Bearer ${scout.id}:${stk}` }
+  const check = async (response, status, code) => {
+    assert.equal(response.status, status)
+    const { error } = await response.json()
+    assert.deepEqual(Object.keys(error), ['code', 'message', 'hint'])
+    assert.ok(error.code === code && error.message && error.hint, error.code)
+  }
+  await check(await request('/mcp', '{}'), 401, 'unauthorized')
+  await check(await request('/login', 'mcp_slt_unknown'), 401, 'unauthorized')
+  await check(await request('/mcp', '{}', { Origin: 'https://attacker.example' }), 403, 'wrong_address')
+  await check(await request('/mcp?x=1', '{}'), 400, 'query_not_allowed')
+  await check(await request('/nothing', '{}'), 404, 'not_found')
+  const got = await fetch(address() + '/mcp')
+  assert.equal(got.headers.get('allow'), 'POST')
+  await check(got, 405, 'method_not_allowed')
+  await check(await request('/mcp', JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'events/list', params: [] }), headers), 400, 'invalid_params')
+  for (const [answer, status, code] of [[429, 429, 'rate_limited'], [423, 423, 'locked'], [500, 503, 'unavailable'], ['none', 503, 'unavailable'], [418, 502, 'bad_answer']]) {
+    upstream.accountsSays = answer
+    await check(await request('/mcp', '{}', { Authorization: `Bearer ${helper.id}:${stk}` }), status, code)
+  }
 })
 
 test('Ting ownership, pagination and untrusted input', async t => {
@@ -724,10 +749,10 @@ test('answers only to its own address, and hands out its own addresses', async t
   // The name of the versions before 0.2 keeps working next to the new one, and only there.
   assert.deepEqual(hosts(defaults.core).slice(0, 2), ['backend.core.teamofsilicons.com', 'core.teamofsilicons.com'])
   // Kubernetes and the load balancer ask with the address of the pod.
-  for (const path of ['/healthz', '/readyz']) {
+  for (const path of ['/healthz', '/health', '/readyz']) {
     const { status, text } = await as('10.0.0.7:8080', path)
     assert.equal(status, 200)
-    assert.deepEqual(JSON.parse(text), { status: 'ok', version: packageVersion, commit: 'unknown' })
+    assert.equal(text, 'ok')
   }
   const helper = (await as('core.example', '/login.py')).text
   assert.ok(helper.includes('CORE = "https://core.example"') && helper.includes(`ACCOUNTS = "${service}"`))

@@ -57,7 +57,7 @@ run() { docker run --rm "${pod[@]}" "$@"; }
 start() { docker run -d --name "$name-core" --network-alias core "${pod[@]}" "$image" serve >/dev/null; step ready; }
 step() {
   docker run --rm --network "$name" -v "$PWD/test:/test:ro" -v "$work/state:/state" \
-    -e "COMMIT=${COMMIT:-}" --entrypoint /nodejs/bin/node "$image" /test/check.mjs "$1"
+    --entrypoint /nodejs/bin/node "$image" /test/check.mjs "$1"
 }
 stop() {
   local begin=$SECONDS
@@ -79,6 +79,8 @@ run "$image" migrate
 echo "ok   migrate, twice, and only with the right certificate"
 
 start
+# The log says which version runs. COMMIT can be set to check it.
+docker logs "$name-core" 2>&1 | grep -q "\"commit\":\"${COMMIT:-}" || { echo "the log does not name the commit"; exit 1; }
 step outside
 step subscribe
 step crowd
