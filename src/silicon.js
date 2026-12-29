@@ -23,6 +23,20 @@ async function request(url, token, body, headers = {}) {
   return response.json()
 }
 
+// Remembers a good answer for so many milliseconds, counted from the question. Who asks while it is on its way gets the same one.
+// A refusal or an error is never remembered: the next one asks again.
+export function remember(ms, ask) {
+  let asked, answer
+  return () => {
+    if (asked === undefined || Date.now() - asked >= ms || Date.now() < asked) {
+      const mine = answer = ask()
+      asked = Date.now()
+      mine.catch(() => { if (answer === mine) asked = undefined })
+    }
+    return answer
+  }
+}
+
 const profile = z.object({
   uuid: z.uuid(), id: z.string().startsWith('si:'), kind: z.literal('silicon'),
   display_name: z.string(), custodian: z.object({ id: z.string(), uuid: z.uuid() }).nullish(),

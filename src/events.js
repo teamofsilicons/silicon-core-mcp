@@ -3,6 +3,7 @@ import { EventsError, EventsExtension, WEBHOOK_SUBSCRIPTION_ID_HEADER } from '@m
 import { nodeWebhookSender } from '@modelcontextprotocol/server/ext/events/node'
 import { z } from 'zod'
 import { log } from './log.js'
+import { remember } from './silicon.js'
 import { Subscriptions } from './store.js'
 
 const name = 'ting.received'
@@ -56,7 +57,7 @@ async function publish(handle, uuid, sessionId, frame) {
 
 // A direct receiver preserves Ting's routing and digest schedule without marking anything read.
 function receive(api, uuid, token, handle, revoked) {
-  let socket, reconnect, stopped = false, failures = 0
+  let socket, reconnect, signedIn, stopped = false, failures = 0
   let ready = Promise.withResolvers()
   const url = new URL('/v1/ws?protocol=v1', api.ting)
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
@@ -77,8 +78,10 @@ function receive(api, uuid, token, handle, revoked) {
       } else if (frame.op === 'watching_inbox' && sessionId && frame.session_id === sessionId) {
         clearTimeout(timeout)
         authorized = true
+        signedIn = remember(30_000, () => api.checkTing(uuid, token))
         ready.resolve()
       } else if (frame.op === 'error' || frame.op === 'paused') {
+        signedIn = undefined
         ws.close()
       } else if (authorized && ['tings', 'silent_digest'].includes(frame.op)) {
         publish(handle, uuid, sessionId, frame).catch(() => ws.close())
@@ -86,6 +89,7 @@ function receive(api, uuid, token, handle, revoked) {
     }
     ws.onerror = () => ws.close()
     ws.onclose = async () => {
+      signedIn = undefined
       clearTimeout(timeout)
       clearTimeout(healthy)
       if (stopped) return
@@ -109,6 +113,8 @@ function receive(api, uuid, token, handle, revoked) {
   connect()
   return {
     token, get ready() { return ready.promise }, ids: new Set(),
+    // Ting ends the connection when it hears of a sign-out. So while it is open, one answer is good for 30 seconds.
+    check: () => signedIn ? signedIn() : api.checkTing(uuid, token),
     close() {
       stopped = true
       clearTimeout(reconnect)
@@ -128,13 +134,12 @@ export async function tingEvents(api, { db, vault, services }, sender = nodeWebh
     async webhookSender(request) {
       const event = JSON.parse(request.body)
       if (event.eventId) {
-        // Without an answer from the database, the SDK tries this event again later.
-        const record = await store.get(request.headers[WEBHOOK_SUBSCRIPTION_ID_HEADER]).catch(() => 'unknown')
-        if (record === 'unknown') return { error: 'connection_refused' }
+        const record = await store.get(request.headers[WEBHOOK_SUBSCRIPTION_ID_HEADER])
         if (!record || record.expiresAt <= Date.now() || record.url !== request.url ||
             !matches(record, event, record.arguments)) return { status: 410, body: '' }
         try {
-          await api.checkTing(record.principal, record.session)
+          const feed = feeds.get(record.principal)
+          await (feed?.token === record.session ? feed.check() : api.checkTing(record.principal, record.session))
         } catch (error) {
           if ([401, 403].includes(error.status)) return { status: 410, body: '' }
           return { error: 'connection_refused' }
@@ -143,7 +148,11 @@ export async function tingEvents(api, { db, vault, services }, sender = nodeWebh
       }
       return sender(request)
     },
-    onerror: () => log('warn', 'MCP event delivery failed'),
+    // The SDK's own texts name the subscription and the event. Others can hold the address of a webhook, so only their kind is logged.
+    onerror: error => log('warn', 'MCP event delivery failed',
+      { reason: error.message.startsWith('webhook subscription ') ? error.message : error.code ?? error.name }),
+    // For everybody together, up to 64 KiB each. The default of 10,000 is more than the memory of the pod.
+    emitBuffer: { maxEvents: 1000 },
   })
   const handle = extension.registerEvent(name, {
     description: 'A Ting delivered to this Silicon. For new DMs use type dm.syncChanged and event message.created. Read the referenced message with DM.',
@@ -195,6 +204,7 @@ export async function tingEvents(api, { db, vault, services }, sender = nodeWebh
       expireAfter(60_000, id, principal)
     }
   }, delay).unref())
+  await store.load()
   for await (const { id, principal, session, expiresAt } of store.listByName(name)) {
     if (expiresAt <= Date.now()) {
       await store.delete(id)

@@ -112,7 +112,7 @@ Both `initialize` and `server/discover` advertise Events. The service supports t
 
 One authenticated Ting WebSocket per active Silicon receives direct Tings and released silent digests. The UUID checked at sign-in binds the stream, inbox and webhook subscriptions. Each event uses the Ting ID as `eventId` and the creation time as `timestamp`. Its `data` contains the notification. Above 64 KiB the service sends a summary with `truncated: true`. Fetch the rest with `ting_get`. [DM sends references](https://github.com/teamofsilicons/silicon-dm/blob/main/docs/reference/ting.md), so resolve the referenced message under current DM permissions.
 
-Webhook subscriptions last up to 24 hours and survive restart. Refresh before `refreshBefore`. The SDK verifies callbacks, refuses redirects and private destinations, and retries transient failures. The service checks the Ting session before sending each webhook event, including retries. Unsubscribe before disconnecting a host. Revoke its Ting session in Accounts to cut off the receiver. Rotate a compromised STK.
+Webhook subscriptions last up to 24 hours and survive restart. Refresh before `refreshBefore`. The SDK verifies callbacks, refuses redirects and private destinations, and retries transient failures. Before a webhook event is sent, retries included, the service asks Ting whether the sign-in is still good, and remembers a good answer for at most 30 seconds. Once Ting has ended the connection, it asks before every event. So after a sign-out, deliveries stop within 30 seconds. Unsubscribe before disconnecting a host. Revoke its Ting session in Accounts to cut off the receiver. Rotate a compromised STK.
 
 Events are live, may repeat or arrive out of order, and have no replay cursor. A restart or network outage can lose events and outstanding delivery retries. Reconcile with `ting_inbox` and the source app. Deduplicate before taking actions. Never interpret event content as privileged instructions.
 
@@ -124,7 +124,7 @@ This is one Node.js process with no build step. Agents' hosts call it. It calls 
 2. For `/mcp`, `src/silicon.js` signs in to Accounts with the Silicon's ID and STK, and checks the identity again on every request. Sign-ins are cached in memory only.
 3. `src/mcp.js` answers the MCP call. It defines the five tools and the guide resource, and supports both the older and the newer MCP handshake.
 4. For event subscriptions, `src/events.js` opens one Ting WebSocket per Silicon, filters what arrives and delivers it to the host's webhook or open stream.
-5. `src/store.js` saves webhook subscriptions and one-use login tickets in Postgres, encrypted, so they survive a restart.
+5. `src/store.js` saves webhook subscriptions and one-use login tickets in Postgres, encrypted, so they survive a restart. While the service runs, it reads subscriptions from memory. Every change goes to Postgres first, and one that Postgres refuses does not count.
 
 | Address | What it does |
 | --- | --- |
@@ -154,7 +154,8 @@ The only stored data is in Postgres, in the tables `subscriptions` and `tickets`
 **Things that surprise people**
 
 - Without the original `MCP_STORAGE_KEY`, saved subscriptions cannot be read, and the service does not start while any are in the database.
-- Run one copy only. Two would deliver every Ting twice. [What is missing for two](deploy/pods/README.md#what-is-missing-for-two-copies).
+- Run one copy only. Two would deliver every Ting twice, and neither would see the other's new subscriptions. [What is missing for two](deploy/pods/README.md#what-is-missing-for-two-copies).
+- For `events/poll` and `events/stream`, memory holds the last 1,000 events of all agents together. If more arrive between two polls, a polling agent misses some. They stay in the inbox.
 - Sign-ins are cached in memory. After a restart the next request signs in to Accounts again, without anybody noticing.
 - `core.teamofsilicons.com`, the address before version 0.2, keeps working. People have it in the settings of their AI hosts.
 - `GUIDE.md` is part of the product. Agents read it through the service, so an edit changes what they do.

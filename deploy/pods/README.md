@@ -28,7 +28,7 @@ A subscription ends 24 hours after its host last renewed it. Those that ran out 
 
 ## What is missing for two copies
 
-Each copy opens its own connection to Ting for every saved subscription, so two copies would deliver every Ting twice. Event streams and `events/poll` also know only what their own copy received. For two copies, one of them has to hold the Ting connection of a Silicon (for example with a Postgres lock), and pass what arrives to the others (`LISTEN/NOTIFY`). Login tickets and subscriptions are already shared.
+Each copy opens its own connection to Ting for every saved subscription, so two copies would deliver every Ting twice. Event streams and `events/poll` also know only what their own copy received. For two copies, one of them has to hold the Ting connection of a Silicon (for example with a Postgres lock), and pass what arrives to the others (`LISTEN/NOTIFY`). Each copy also reads subscriptions from its own memory, so it would have to hear of changes by the other. Login tickets are already shared.
 
 Until then `pod.yaml` has `update: stop_first`: the old copy stops, then the new one starts.
 

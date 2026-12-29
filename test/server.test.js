@@ -51,7 +51,7 @@ async function listen(server) {
 async function fixture(t, { realSender = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'silicon-core-mcp-'))
   const vault = new Vault(randomBytes(32))
-  const upstream = { calls: [], revoked: false, denied: false, items: [message(scout)] }
+  const upstream = { calls: [], revoked: false, readOnly: false, denied: false, items: [message(scout)] }
   const mock = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost')
     let data = ''
@@ -74,7 +74,7 @@ async function fixture(t, { realSender = false } = {}) {
     }
     if (url.pathname === '/v1/session' && account && req.headers['idempotency-key'])
       return reply({ session_token: 'ting_' + account.uuid, identity: account })
-    if (account && bearer === 'ting_' + account.uuid && !upstream.revoked) {
+    if (account && bearer === 'ting_' + account.uuid && ![true, account.uuid].includes(upstream.revoked)) {
       if (url.pathname === '/v1/me') return reply({ ...account, authenticated: true })
       const owned = upstream.items.filter(item => item.for === account.uuid)
       if (url.pathname === '/v1/inbox') return reply({ items: owned, next_cursor: 'cur_abc' })
@@ -112,16 +112,32 @@ async function fixture(t, { realSender = false } = {}) {
   const sender = async request => {
     const body = JSON.parse(request.body)
     callbacks.push({ ...request, value: body })
+    if (upstream.hookBroken) throw new Error('No route to ' + request.url)
+    if (upstream.hookDown && body.eventId) return { status: 503, body: '' }
     if (body.type === 'verification') return { status: 200, body: JSON.stringify({ challenge: upstream.badChallenge ? 'wrong' : body.challenge }) }
     return { status: 204, body: '' }
   }
 
   const urls = { accounts: service, ting: service, core: 'https://core.example' }
   const stored = () => db.query('SELECT id, payload FROM subscriptions WHERE services = $1', [services(urls)]).then(r => r.rows)
+  // The same database, but `readOnly` makes it refuse every change.
+  // With `answerLost` it makes a change, but the answer never comes back.
+  const database = {
+    async query(...args) {
+      const change = /^(INSERT|UPDATE|DELETE)/.test(args[0].text ?? args[0])
+      if (change && upstream.readOnly) throw Object.assign(new Error('read only'), { code: '25006' })
+      const answer = await db.query(...args)
+      if (change && upstream.answerLost) {
+        upstream.answerLost = false
+        throw new Error('Query read timeout')
+      }
+      return answer
+    },
+  }
   let app, base
   async function restart() {
     await app?.close()
-    app = await createApp({ urls, db, vault, sender: realSender ? undefined : sender })
+    app = await createApp({ urls, db: database, vault, sender: realSender ? undefined : sender })
     base = await listen(app.http)
   }
   t.after(async () => {
@@ -341,6 +357,142 @@ test('Ting revocation stops new webhook deliveries', async t => {
   await eventually(() => !sockets.has(scout.uuid))
   await delay(30)
   assert.ok(!callbacks.some(c => c.value.eventId))
+})
+
+const tingAsked = (upstream, who) => upstream.calls.filter(c => c.path === '/v1/me' && c.bearer === 'ting_' + who.uuid).length
+const arrived = (callbacks, ting) => callbacks.filter(c => c.value.eventId === ting.id).length
+
+test('after a sign-out, deliveries go on for at most 30 seconds', async t => {
+  const { rpc, upstream, callbacks, sockets } = await fixture(t)
+  await rpc('events/subscribe', subscription)
+  await rpc('events/subscribe', subscription, helper)
+  const start = Date.now()
+  let now = start
+  t.mock.method(Date, 'now', () => now)
+  const send = who => {
+    const ting = message(who)
+    sockets.get(who.uuid).sendFrame({ op: 'tings', tings: [ting] })
+    return ting
+  }
+  const delivered = async who => {
+    const ting = send(who)
+    await eventually(() => arrived(callbacks, ting))
+  }
+  for (let i = 0; i < 5; i++) await delivered(scout)
+  assert.equal(tingAsked(upstream, scout), 1)
+  upstream.revoked = scout.uuid
+  now = start + 29_900
+  await delivered(scout)
+  assert.equal(tingAsked(upstream, scout), 1)
+  // The good answer about one agent says nothing about another, nor the other way round.
+  await delivered(helper)
+  now = start + 30_000
+  for (let i = 0; i < 2; i++) {
+    const late = send(scout)
+    // A refused answer isn't remembered, not even as a refusal.
+    await eventually(() => tingAsked(upstream, scout) === 2 + i)
+    await delay(30)
+    assert.equal(arrived(callbacks, late), 0)
+  }
+  await delivered(helper)
+})
+
+test('nothing is delivered once the connection of a signed-out agent has ended', { timeout: 10_000 }, async t => {
+  const { rpc, upstream, callbacks, sockets } = await fixture(t)
+  await rpc('events/subscribe', subscription)
+  const socket = sockets.get(scout.uuid)
+  upstream.hookDown = true
+  const ting = message(scout)
+  socket.sendFrame({ op: 'tings', tings: [ting] })
+  await eventually(() => arrived(callbacks, ting) === 1)
+  upstream.revoked = true
+  // The subscription can't even be deleted, so only the question to Ting is left to stop the next try.
+  upstream.readOnly = true
+  upstream.hookDown = false
+  socket.sendFrame({ op: 'paused', reason: 'session_expired' })
+  const asked = tingAsked(upstream, scout)
+  for (let i = 0; i < 60 && tingAsked(upstream, scout) < asked + 2; i++) await delay(100)
+  await delay(50)
+  assert.ok(tingAsked(upstream, scout) >= asked + 2)
+  assert.equal(arrived(callbacks, ting), 1)
+})
+
+test('when Postgres refuses a change, memory does not have it either', async t => {
+  const { rpc, upstream, callbacks, sockets, stored, restart } = await fixture(t)
+  const deliver = async key => {
+    const ting = message(scout)
+    sockets.get(scout.uuid).sendFrame({ op: 'tings', tings: [ting] })
+    await eventually(() => arrived(callbacks, ting))
+    verify(callbacks.at(-1), key)
+    return callbacks.at(-1)
+  }
+  upstream.readOnly = true
+  assert.ok((await rpc('events/subscribe', subscription)).error)
+  assert.equal(sockets.size, 0)
+  assert.equal((await stored()).length, 0)
+  upstream.readOnly = false
+  upstream.answerLost = true
+  assert.ok((await rpc('events/subscribe', subscription)).error)
+  for (let i = 0; i < 50 && (await stored()).length; i++) await delay(10)
+  assert.equal((await stored()).length, 0)
+  const { id } = await rpc('events/subscribe', subscription)
+  assert.equal((await stored()).length, 1)
+  await deliver(secret)
+
+  // A refused renewal keeps the earlier record, here seen by its signing secret.
+  const key = 'whsec_' + randomBytes(32).toString('base64')
+  upstream.readOnly = true
+  assert.ok((await rpc('events/subscribe', { ...subscription, delivery: { ...subscription.delivery, secret: key } })).error)
+  assert.throws(() => verify(callbacks.at(-1), key))
+  assert.equal((await deliver(secret)).headers['webhook-signature'].split(' ').length, 1)
+  const { name, arguments: args, delivery: { mode, url } } = subscription
+  const removal = { name, arguments: args, delivery: { mode, url } }
+  assert.ok((await rpc('events/unsubscribe', removal)).error)
+  assert.equal((await deliver(secret)).headers['X-MCP-Subscription-Id'], id)
+  upstream.readOnly = false
+  await restart()
+  await deliver(secret)
+  await rpc('events/unsubscribe', removal)
+  assert.equal(sockets.size, 0)
+  assert.equal((await stored()).length, 0)
+})
+
+test('a Ting costs no question to the database', async t => {
+  const { rpc, upstream, callbacks, sockets } = await fixture(t)
+  await rpc('events/subscribe', subscription)
+  const query = t.mock.method(db, 'query')
+  const ting = message(scout)
+  sockets.get(scout.uuid).sendFrame({ op: 'tings', tings: [ting] })
+  await eventually(() => arrived(callbacks, ting))
+  assert.equal(query.mock.callCount(), 0)
+  assert.equal(tingAsked(upstream, scout), 1)
+})
+
+test('the log says why a delivery failed, without the address of the webhook', async t => {
+  const { rpc, upstream, sockets } = await fixture(t)
+  await rpc('events/subscribe', subscription)
+  const lines = []
+  t.mock.method(console, 'error', line => lines.push(line))
+  upstream.hookBroken = true
+  sockets.get(scout.uuid).sendFrame({ op: 'tings', tings: [message(scout)] })
+  await eventually(() => lines.length)
+  assert.equal(JSON.parse(lines[0]).message, 'MCP event delivery failed')
+  assert.ok(JSON.parse(lines[0]).reason)
+  assert.doesNotMatch(lines.join(), /secret-route|receiver\.example/)
+})
+
+test('at most 1,000 events wait in memory for polling agents', async t => {
+  const { rpc, sockets } = await fixture(t)
+  const params = { name: 'ting.received', arguments: {} }
+  await rpc('events/poll', params)
+  await rpc('events/poll', params, helper)
+  const [early, late] = [message(scout), message(scout)]
+  sockets.get(scout.uuid).sendFrame({ op: 'tings', tings: [early] })
+  sockets.get(helper.uuid).sendFrame({ op: 'tings', tings: Array.from({ length: 1000 }, () => message(helper)) })
+  await delay(300)
+  sockets.get(scout.uuid).sendFrame({ op: 'tings', tings: [late] })
+  await delay(30)
+  assert.deepEqual((await rpc('events/poll', params)).events.map(e => e.eventId), [late.id])
 })
 
 test('expired CLI tickets and stored webhook subscriptions stay expired', async t => {
