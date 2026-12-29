@@ -1,6 +1,6 @@
 # Core MCP in a pod
 
-Last updated: 2026-12-27
+Last updated: 2026-12-29
 
 A pod is one running copy of a program in its own small box. Kubernetes starts and stops it as needed, so it keeps nothing for itself. [`../pod.yaml`](../pod.yaml) says what the service needs, and `docker build .` in the root makes the image: Node, the service and nothing else.
 
@@ -35,5 +35,5 @@ Until then `pod.yaml` has `update: stop_first`: the old copy stops, then the new
 ## What surprises people
 
 - **Tings during an update.** A Ting from the seconds between two copies reaches the webhook when the new copy has started: it reads the inbox back to the moment the old one saved when it stopped. After a crash that moment is up to a minute old, so some Tings arrive twice. Silent digests, and retries that were waiting for a webhook that was down, are lost.
-- **Host names.** `/healthz` and `/readyz` answer under every name, because Kubernetes asks with the address of the pod. Everything else answers 403 under a name that is not ours.
+- **Host names.** `/healthz`, `/health` and `/readyz` answer under every name, because Kubernetes asks with the address of the pod. Everything else answers 403 under a name that is not ours.
 - **Webhooks go to the internet.** The service refuses private addresses, so the pod needs the normal way out.

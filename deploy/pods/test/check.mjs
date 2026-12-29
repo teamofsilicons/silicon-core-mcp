@@ -123,10 +123,10 @@ const steps = {
   async running() {
     await tool('silicon_whoami')
     await standIns('/slow', '3000')
-    const answer = tool('silicon_whoami')
+    const answer = tool('silicon_slt', { app_id: 'briefcase' })
     await delay(500)
     save('running', true)
-    assert.equal((await answer).id, 'si:scout')
+    assert.equal((await answer).app_id, 'briefcase')
     await standIns('/slow', '0')
   },
   async 'no-database'() {

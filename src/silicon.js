@@ -157,7 +157,7 @@ export class Silicon {
     const { account, tokens, expires, signedIn } = session
     const me = profile.parse(await request(this.accounts + '/v1/me', tokens.access_token))
     if (me.uuid !== account.uuid || me.id !== account.id) throw new ServiceError(401)
-    // shortcut: Accounts CLI 0.8 has no first-party SLT grant, retire when it accepts one.
+    // shortcut: Accounts CLI 0.9 has no first-party SLT grant, retire when it accepts one.
     return {
       url: this.accounts, kind: me.kind, account: me, method: 'silicon_stk',
       access_token: tokens.access_token, refresh_token: tokens.refresh_token,

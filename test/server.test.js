@@ -898,12 +898,14 @@ test('stopping finishes a running request and ends open event streams', { timeou
   })
   await eventually(() => sockets.size === 1)
   upstream.slow = 500
-  const running = call('silicon_whoami')
-  await delay(100)
   const started = Date.now()
+  // An app token is always asked for live, so this one waits for Accounts.
+  const running = call('silicon_slt', { app_id: 'briefcase' })
+  await delay(100)
   await stop()
-  assert.ok(Date.now() - started < 5000)
-  assert.equal(JSON.parse((await running).content[0].text).id, scout.id)
+  const took = Date.now() - started
+  assert.ok(took >= 500 && took < 5000)
+  assert.equal(JSON.parse((await running).content[0].text).app_id, 'briefcase')
   await stream.text().catch(() => {})
   assert.equal(sockets.size, 0)
 })
