@@ -1,8 +1,7 @@
-import { existsSync, readFileSync, statfsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { setTimeout as delay } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
-import { totalmem } from 'node:os'
 import { toNodeHandler } from '@modelcontextprotocol/node'
 import { hostHeaderValidationResponse, originValidationResponse } from '@modelcontextprotocol/server'
 import { Silicon } from './src/silicon.js'
@@ -35,8 +34,6 @@ export async function createApp({ urls = defaults, db, vault, sender }) {
   const events = await tingEvents(api, store, sender)
   const mcp = protocol(api, events.extension, guide, version)
   let stopping = false, busy = 0
-  const started = Date.now()
-  const requests = { total: 0, byEndpoint: Object.create(null) }
 
   async function route(request) {
     const rejection = hostHeaderValidationResponse(request, allowed) ?? originValidationResponse(request, allowed)
@@ -60,34 +57,13 @@ export async function createApp({ urls = defaults, db, vault, sender }) {
     }
   }
 
-  function storage() {
-    try {
-      const stat = statfsSync('/')
-      return { used_bytes: Number(stat.blocks - stat.bfree) * Number(stat.bsize), total_bytes: Number(stat.blocks) * Number(stat.bsize) }
-    } catch {
-      return { used_bytes: null, total_bytes: null }
-    }
-  }
-
-  // /healthz: the program runs. /readyz: its database answers too. /health exposes process metrics.
-  // Health checks come with any Host header.
+  // /healthz: the program runs. /readyz: its database answers too. Health checks come with any Host header.
   async function health(path, res) {
     const ok = path === '/healthz' || (!stopping && await db.query({
       text: 'SELECT (SELECT count(*) FROM subscriptions WHERE false) + (SELECT count(*) FROM tickets WHERE false)', query_timeout: 3000,
     }).then(() => true, () => false))
     res.writeHead(ok ? 200 : 503, { 'Content-Type': 'application/json' })
-    if (path === '/health') {
-      const rss = process.memoryUsage().rss
-      res.end(JSON.stringify({
-        status: ok ? 'ok' : 'unavailable', service: 'silicon-core-mcp',
-        uptime_seconds: Math.floor((Date.now() - started) / 1000),
-        memory: { used_bytes: rss, total_bytes: totalmem() }, storage: storage(),
-        requests_total: requests.total, requests_by_endpoint: { ...requests.byEndpoint },
-        process: { pid: process.pid }, ...release,
-      }))
-    } else {
-      res.end(JSON.stringify({ status: ok ? 'ok' : 'unavailable', ...release }))
-    }
+    res.end(JSON.stringify({ status: ok ? 'ok' : 'unavailable', ...release }))
   }
 
   const handler = toNodeHandler({
@@ -97,19 +73,12 @@ export async function createApp({ urls = defaults, db, vault, sender }) {
     },
   }, { maxRequestBodySize: 128 * 1024 })
   const http = createServer((req, res) => {
-    const pathname = new URL(req.url, 'http://localhost').pathname
-    if (!['/health', '/healthz', '/readyz'].includes(pathname)) {
-      res.once('finish', () => {
-        requests.total++
-        requests.byEndpoint[pathname] = (requests.byEndpoint[pathname] || 0) + 1
-      })
-    }
     res.setHeader('Cache-Control', 'no-store')
     res.setHeader('X-Content-Type-Options', 'nosniff')
     res.setHeader('Referrer-Policy', 'no-referrer')
     res.setHeader('Strict-Transport-Security', 'max-age=31536000')
     if (stopping) res.setHeader('Connection', 'close')
-    return ['/health', '/healthz', '/readyz'].includes(pathname) ? health(pathname, res) : handler(req, res)
+    return ['/healthz', '/readyz'].includes(req.url) ? health(req.url, res) : handler(req, res)
   })
   // Longer than the 900 seconds after which the load balancer drops a silent connection, so it never sends into a closed one.
   http.keepAliveTimeout = 910_000

@@ -28,15 +28,15 @@ const server = createServer(tls, async (req, res) => {
     state.callbacks.push({ headers: req.headers, text })
     return res.writeHead(204).end()
   }
-  if (at === 'backend.accounts.teamofsilicons.com/silicons/login') {
+  if (at === 'backend.accounts.teamofsilicons.com/v1/silicons/login') {
     state.logins++
     return reply({ account, access_token: 'access', refresh_token: 'refresh', expires_in: 1800 })
   }
-  if (at === 'backend.accounts.teamofsilicons.com/me' && bearer === 'Bearer access') return reply(account)
-  if (at === 'backend.accounts.teamofsilicons.com/me/short-lived-tokens' && bearer === 'Bearer access')
+  if (at === 'backend.accounts.teamofsilicons.com/v1/me' && bearer === 'Bearer access') return reply(account)
+  if (at === 'backend.accounts.teamofsilicons.com/v1/me/short-lived-tokens' && bearer === 'Bearer access')
     return reply({ slt: 'slt_1', app_id: JSON.parse(text).app_id, expires_at: new Date(Date.now() + 120_000) })
-  if (at === 'backend.ting.teamofsilicons.com/session') return reply({ session_token: 'ting', identity: account })
-  if (at === 'backend.ting.teamofsilicons.com/me' && bearer === 'Bearer ting') return reply({ ...account, authenticated: true })
+  if (at === 'backend.ting.teamofsilicons.com/v1/session') return reply({ session_token: 'ting', identity: account })
+  if (at === 'backend.ting.teamofsilicons.com/v1/me' && bearer === 'Bearer ting') return reply({ ...account, authenticated: true })
   reply({}, 401)
 })
 
