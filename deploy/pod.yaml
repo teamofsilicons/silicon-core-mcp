@@ -34,4 +34,3 @@ max_request_mb: 1
 max_request_seconds: 60
 stop_seconds: 30         # it stops by itself within 25
 jobs: []
-data_today: sqlite

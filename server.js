@@ -1,13 +1,13 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { setTimeout as delay } from 'node:timers/promises'
-import { parseArgs } from 'node:util'
 import { toNodeHandler } from '@modelcontextprotocol/node'
 import { hostHeaderValidationResponse, originValidationResponse } from '@modelcontextprotocol/server'
 import { Silicon } from './src/silicon.js'
 import { defaults, endpoints, hosts } from './src/endpoints.js'
 import { log } from './src/log.js'
 import { protocol } from './src/mcp.js'
+import { problem, refusal } from './src/problem.js'
 import { connect, migrate, services, Tickets, Vault } from './src/store.js'
 import { tingEvents } from './src/events.js'
 
@@ -37,33 +37,32 @@ export async function createApp({ urls = defaults, db, vault, sender }) {
 
   async function route(request) {
     const rejection = hostHeaderValidationResponse(request, allowed) ?? originValidationResponse(request, allowed)
-    if (rejection) return rejection
+    if (rejection) return problem(403, 'wrong_address', 'This service does not answer under this Host or Origin.', `Use ${urls.core}.`)
     const { pathname, search } = new URL(request.url)
-    if (search) return new Response(null, { status: 400 })
+    if (search) return problem(400, 'query_not_allowed', 'Addresses here take no query string.', 'Leave out everything from the question mark on. Credentials belong in headers.')
     if (request.method === 'GET') {
       if (pathname === '/') return new Response(guide, { headers: { 'Content-Type': 'text/markdown; charset=utf-8' } })
       if (pathname === '/login.py') return new Response(helper)
       if (pathname === '/silicon-plugin.zip' && plugin) return new Response(plugin, { headers: { 'Content-Type': 'application/zip' } })
     }
-    if (!['/mcp', '/', '/login'].includes(pathname)) return new Response(null, { status: 404 })
-    if (request.method !== 'POST') return new Response(null, { status: 405, headers: { Allow: 'POST' } })
+    if (!['/mcp', '/', '/login'].includes(pathname)) return problem(404, 'not_found', 'Nothing is at this address.', 'MCP is at POST /mcp, and the guide at GET /.')
+    if (request.method !== 'POST')
+      return problem(405, 'method_not_allowed', 'This address only takes POST.', 'Send a POST request.', { Allow: 'POST' })
     try {
       if (pathname === '/login') return Response.json(await api.redeem((await request.text()).trim()))
       return await mcp.fetch(request, await api.authenticate(request.headers))
     } catch (error) {
-      const status = [401, 403, 423, 429].includes(error.status) ? error.status : 502
-      return Response.json({ error: status === 401 ? 'Silicon authentication required' : 'Silicon request failed' },
-        { status, headers: status === 401 ? { 'WWW-Authenticate': 'Bearer realm="Silicon"' } : {} })
+      return refusal(error)
     }
   }
 
-  // /healthz: the program runs. /readyz: its database answers too. Health checks come with any Host header.
+  // /healthz and /health: the program runs. /readyz: its database answers too. Health checks come with any Host header.
   async function health(path, res) {
-    const ok = path === '/healthz' || (!stopping && await db.query({
-      text: 'SELECT (SELECT count(*) FROM subscriptions WHERE false) + (SELECT count(*) FROM tickets WHERE false)', query_timeout: 3000,
+    const ok = path !== '/readyz' || (!stopping && await db.query({
+      text: 'SELECT (SELECT count(*) FROM subscriptions WHERE false) + (SELECT count(*) FROM tickets WHERE false) + (SELECT count(*) FROM moments WHERE false)', query_timeout: 3000,
     }).then(() => true, () => false))
-    res.writeHead(ok ? 200 : 503, { 'Content-Type': 'application/json' })
-    res.end(JSON.stringify({ status: ok ? 'ok' : 'unavailable', ...release }))
+    res.writeHead(ok ? 200 : 503, { 'Content-Type': 'text/plain' })
+    res.end(ok ? 'ok' : 'unavailable')
   }
 
   const handler = toNodeHandler({
@@ -78,14 +77,14 @@ export async function createApp({ urls = defaults, db, vault, sender }) {
     res.setHeader('Referrer-Policy', 'no-referrer')
     res.setHeader('Strict-Transport-Security', 'max-age=31536000')
     if (stopping) res.setHeader('Connection', 'close')
-    return ['/healthz', '/readyz'].includes(req.url) ? health(req.url, res) : handler(req, res)
+    return ['/healthz', '/health', '/readyz'].includes(req.url) ? health(req.url, res) : handler(req, res)
   })
   // Longer than the 900 seconds after which the load balancer drops a silent connection, so it never sends into a closed one.
   http.keepAliveTimeout = 910_000
 
   return {
     http, restored: events.restored,
-    // Finishes what is running, then ends open event streams, so their hosts connect again. Takes at most 23 seconds.
+    // Finishes what is running, then ends open event streams, so their hosts connect again. Takes at most 24 seconds.
     async close() {
       stopping = true
       const closed = new Promise(done => http.close(done))
@@ -99,8 +98,7 @@ export async function createApp({ urls = defaults, db, vault, sender }) {
 }
 
 async function main([command, ...args]) {
-  if (!['serve', 'migrate', 'move-data'].includes(command))
-    throw new Error('Usage: node server.js serve | migrate | move-data --from FOLDER')
+  if (!['serve', 'migrate'].includes(command)) throw new Error('Usage: node server.js serve | migrate')
   const { DATABASE_URL, MCP_STORAGE_KEY: key, HOST = '127.0.0.1', PORT = 8787 } = process.env
   const db = connect(DATABASE_URL, Number(process.env.DATABASE_MAX_CONNECTIONS || 5))
   if (command === 'migrate') {
@@ -110,13 +108,6 @@ async function main([command, ...args]) {
   }
   if (!/^[0-9a-f]{64}$/i.test(key ?? '')) throw new Error('Set MCP_STORAGE_KEY to 32 random bytes in hex')
   const vault = new Vault(Buffer.from(key, 'hex'))
-  if (command === 'move-data') {
-    const { values: { from } } = parseArgs({ args, options: { from: { type: 'string' } } })
-    if (!from) throw new Error('move-data needs --from FOLDER')
-    const { moveData } = await import('./src/move.js')
-    log('info', 'Copied and compared', await moveData({ from, db, vault, services: services(endpoints([], process.env)) }))
-    return db.end()
-  }
   const app = await createApp({ urls: endpoints(args, process.env), db, vault })
   for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, async () => {
     log('info', 'Stopping')

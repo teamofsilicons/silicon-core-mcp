@@ -8,15 +8,12 @@ import {
 import { createServer, get } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import { after, before, test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createApp } from '../server.js'
 import { defaults, endpoints, hosts } from '../src/endpoints.js'
-import { moveData } from '../src/move.js'
-import { connect, migrate, services, Subscriptions, Vault } from '../src/store.js'
+import { connect, migrate, services, Vault } from '../src/store.js'
 
-const { version: packageVersion } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 // An empty Postgres that these tests may fill, for example postgres://postgres:postgres@localhost:5432/postgres
 const db = connect(process.env.TEST_DATABASE_URL)
 before(async () => {
@@ -53,32 +50,48 @@ async function listen(server) {
 async function fixture(t, { realSender = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'silicon-core-mcp-'))
   const vault = new Vault(randomBytes(32))
-  const upstream = { calls: [], revoked: false, denied: false, items: [message(scout)] }
+  const upstream = { calls: [], revoked: false, readOnly: false, denied: false, items: [{ ...message(scout), created_at: '2026-01-01T00:00:00Z' }] }
   const mock = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost')
     let data = ''
     for await (const part of req) data += part
     const input = data && JSON.parse(data)
     const bearer = req.headers.authorization?.slice(7)
-    upstream.calls.push({ path: url.pathname, params: url.searchParams, input, bearer })
+    upstream.calls.push({ path: url.pathname, params: url.searchParams, input, bearer, key: req.headers['idempotency-key'] })
     if (upstream.slow) await delay(upstream.slow)
     function reply(value, status = 200) {
       res.writeHead(status, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify(value))
     }
+    if (upstream.accountsSays === 'none') return res.destroy()
+    if (upstream.accountsSays) return reply({}, upstream.accountsSays)
     const account = accounts.find(a => a.id === input?.id || bearer?.endsWith(a.uuid) || input?.slt === 'slt_ting_' + a.uuid)
-    if (url.pathname === '/v1/silicons/login' && account && input.stk === stk)
-      return reply({ account, access_token: 'access_' + account.uuid, refresh_token: 'refresh_secret', expires_in: 1800 })
-    if (account && bearer === 'access_' + account.uuid && !upstream.denied) {
+    if (url.pathname === '/v1/silicons/login' && account && input.stk === stk && !upstream.loginRefused) {
+      upstream.refresh = { token: 'refresh_secret', uuid: account.uuid }
+      return reply({ account, access_token: 'access_' + account.uuid, refresh_token: 'refresh_secret', expires_in: upstream.life ?? 1800 })
+    }
+    if (url.pathname === '/v1/oauth/token') {
+      if (upstream.refreshStatus) return reply({ error: 'invalid_grant' }, upstream.refreshStatus)
+      if (input.grant_type !== 'refresh_token' || input.client_id !== 'silicon-accounts' || input.refresh_token !== upstream.refresh.token)
+        return reply({ error: 'invalid_grant' }, 400)
+      upstream.refresh.token = 'refresh_secret_' + randomUUID()
+      return reply({ access_token: 'access_' + upstream.refresh.uuid, refresh_token: upstream.refresh.token, expires_in: upstream.life ?? 1800 })
+    }
+    if (account && bearer === 'access_' + account.uuid && ![true, account.uuid].includes(upstream.denied)) {
       if (url.pathname === '/v1/me') return reply(account)
       if (url.pathname === '/v1/me/short-lived-tokens')
         return reply({ slt: 'slt_' + input.app_id + '_' + account.uuid, app_id: input.app_id, expires_at: new Date(Date.now() + 120000) })
     }
     if (url.pathname === '/v1/session' && account && req.headers['idempotency-key'])
       return reply({ session_token: 'ting_' + account.uuid, identity: account })
-    if (account && bearer === 'ting_' + account.uuid && !upstream.revoked) {
+    if (account && bearer === 'ting_' + account.uuid && ![true, account.uuid].includes(upstream.revoked)) {
       if (url.pathname === '/v1/me') return reply({ ...account, authenticated: true })
+      if (url.pathname === '/v1/inbox' && upstream.inboxDown) {
+        upstream.inboxDown = 'asked'
+        return reply({}, 503)
+      }
       const owned = upstream.items.filter(item => item.for === account.uuid)
+      if (url.pathname === '/v1/inbox' && url.searchParams.get('cursor') === 'cur_abc') return reply({ items: [] })
       if (url.pathname === '/v1/inbox') return reply({ items: owned, next_cursor: 'cur_abc' })
       const record = owned.find(item => url.pathname === '/v1/inbox/' + item.id)
       if (record) return reply(record)
@@ -114,26 +127,46 @@ async function fixture(t, { realSender = false } = {}) {
   const sender = async request => {
     const body = JSON.parse(request.body)
     callbacks.push({ ...request, value: body })
+    if (upstream.hookBroken) throw new Error('No route to ' + request.url)
+    if (upstream.hookDown && body.eventId) return { status: 503, body: '' }
     if (body.type === 'verification') return { status: 200, body: JSON.stringify({ challenge: upstream.badChallenge ? 'wrong' : body.challenge }) }
     return { status: 204, body: '' }
   }
 
   const urls = { accounts: service, ting: service, core: 'https://core.example' }
   const stored = () => db.query('SELECT id, payload FROM subscriptions WHERE services = $1', [services(urls)]).then(r => r.rows)
+  // The same database, but `readOnly` makes it refuse every change.
+  // With `answerLost` it makes a change, but the answer never comes back.
+  const database = {
+    async query(...args) {
+      const change = /^(INSERT|UPDATE|DELETE)/.test(args[0].text ?? args[0])
+      if (change && upstream.readOnly) throw Object.assign(new Error('read only'), { code: '25006' })
+      const answer = await db.query(...args)
+      if (change && upstream.answerLost) {
+        upstream.answerLost = false
+        throw new Error('Query read timeout')
+      }
+      return answer
+    },
+  }
   let app, base
-  async function restart() {
-    await app?.close()
-    app = await createApp({ urls, db, vault, sender: realSender ? undefined : sender })
+  const moment = () => db.query('SELECT * FROM moments WHERE services = $1', [services(urls)]).then(r => r.rows[0])
+  async function start() {
+    app = await createApp({ urls, db: database, vault, sender: realSender ? undefined : sender })
     base = await listen(app.http)
+  }
+  async function restart() {
+    await app.close()
+    await start()
   }
   t.after(async () => {
     await app.close()
     globalThis.WebSocket = OriginalSocket
     mock.close()
     rmSync(dir, { recursive: true })
-    await db.query('DELETE FROM subscriptions WHERE services = $1', [services(urls)])
+    for (const table of ['subscriptions', 'moments']) await db.query(`DELETE FROM ${table} WHERE services = $1`, [services(urls)])
   })
-  await restart()
+  await start()
 
   const request = (path, body, headers = {}) => fetch(base + path, {
     method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body,
@@ -154,7 +187,7 @@ async function fixture(t, { realSender = false } = {}) {
     return body.error ? { error: body.error, status: response.status } : body.result
   }
   const call = (name, args, who) => rpc('tools/call', { name, arguments: args }, who)
-  return { rpc, call, sockets, request, upstream, restart, stop: () => app.close(), callbacks, stored, dir, service, address: () => base }
+  return { rpc, call, sockets, request, upstream, start, restart, moment, stop: () => app.close(), callbacks, stored, dir, service, address: () => base }
 }
 
 async function eventually(check) {
@@ -205,8 +238,108 @@ test('authenticated discovery, guide, one-time CLI sign-in and app SLTs', async 
   assert.equal(session.account.uuid, scout.uuid)
   assert.equal(session.refresh_token, 'refresh_secret')
   assert.equal(JSON.parse((await call('silicon_slt', { app_id: 'briefcase' })).content[0].text).slt, 'slt_briefcase_' + scout.uuid)
-  upstream.denied = true
-  assert.equal((await call('silicon_whoami')).status, 401)
+})
+
+const asked = (upstream, path) => upstream.calls.filter(c => c.path === path).length
+
+test('after a sign-out, reads and polls answer for at most 3 minutes, app tokens and /login not at all', async t => {
+  const { rpc, call, request, upstream } = await fixture(t)
+  const start = Date.now()
+  let now = start
+  t.mock.method(Date, 'now', () => now)
+  const poll = who => rpc('events/poll', { name: 'ting.received', arguments: {} }, who)
+  const { slt } = JSON.parse((await call('silicon_slt')).content[0].text)
+  await call('silicon_whoami')
+  assert.ok((await poll(scout)).events)
+  const questions = asked(upstream, '/v1/me')
+  for (let i = 0; i < 5; i++) assert.equal(JSON.parse((await call('silicon_whoami')).content[0].text).id, scout.id)
+  assert.equal(asked(upstream, '/v1/me'), questions)
+  upstream.denied = scout.uuid
+  assert.equal((await call('silicon_slt', { app_id: 'briefcase' })).isError, true)
+  assert.equal((await request('/login', slt)).status, 401)
+  // The good answer is only for this ID with this STK.
+  const other = await request('/mcp', '{}', { Authorization: `Bearer ${scout.id}:stk-00000000` })
+  assert.equal(other.status, 401)
+  now = start + 179_900
+  assert.equal(JSON.parse((await call('silicon_whoami')).content[0].text).id, scout.id)
+  assert.ok((await poll(scout)).events)
+  assert.equal(JSON.parse((await call('silicon_whoami', {}, helper)).content[0].text).id, helper.id)
+  now = start + 180_000
+  assert.equal((await poll(scout)).status, 401)
+  // A refusal isn't turned into a good answer, and says nothing about another agent.
+  for (let i = 0; i < 2; i++) assert.equal((await call('silicon_whoami')).status, 401)
+  assert.equal(JSON.parse((await call('silicon_whoami', {}, helper)).content[0].text).id, helper.id)
+  upstream.denied = false
+  assert.equal(JSON.parse((await call('silicon_whoami')).content[0].text).id, scout.id)
+})
+
+test('an agent signs in once and is refreshed after that', async t => {
+  const { call, request, upstream, stored } = await fixture(t)
+  const lines = []
+  for (const name of ['log', 'error']) t.mock.method(console, name, line => lines.push(line))
+  const whoami = async () => (await call('silicon_whoami')).content?.[0].text.includes(scout.id) ?? false
+  // Core forgets a token three minutes before its end, here after 200 ms.
+  upstream.life = 180.2
+  assert.ok(await whoami())
+  for (let i = 1; i <= 2; i++) {
+    await delay(250)
+    assert.deepEqual(await Promise.all([1, 2, 3].map(whoami)), [true, true, true])
+    assert.deepEqual([asked(upstream, '/v1/silicons/login'), asked(upstream, '/v1/oauth/token')], [1, i])
+  }
+  // Without an answer the same operation is tried again, with the same key.
+  upstream.refreshStatus = 503
+  await delay(250)
+  assert.equal(await whoami(), false)
+  upstream.refreshStatus = undefined
+  assert.ok(await whoami())
+  const [failed, repeated] = upstream.calls.filter(c => c.path === '/v1/oauth/token').slice(-2)
+  assert.ok(failed.key)
+  assert.deepEqual([repeated.key, repeated.input], [failed.key, failed.input])
+  assert.equal(asked(upstream, '/v1/silicons/login'), 1)
+  // A refused refresh means one new sign-in.
+  upstream.refreshStatus = 400
+  await delay(250)
+  assert.ok(await whoami())
+  assert.deepEqual([asked(upstream, '/v1/silicons/login'), asked(upstream, '/v1/oauth/token')], [2, 5])
+  // If that is refused too, it ends there.
+  upstream.loginRefused = true
+  await delay(250)
+  assert.equal(await whoami(), false)
+  assert.deepEqual([asked(upstream, '/v1/silicons/login'), asked(upstream, '/v1/oauth/token')], [3, 6])
+  upstream.loginRefused = false
+  upstream.refreshStatus = undefined
+  upstream.life = 1800
+  assert.ok(await whoami())
+  // The ticket for the CLI hands over the newest tokens, and Core doesn't use them any more.
+  const { slt } = JSON.parse((await call('silicon_slt')).content[0].text)
+  assert.ok((await (await request('/login', slt)).json()).refresh_token)
+  assert.equal(asked(upstream, '/v1/silicons/login'), 4)
+  assert.doesNotMatch(lines.join(), /refresh_secret|access_/)
+  assert.equal((await stored()).length, 0)
+})
+
+test('every error has a code, a message and a hint, and Accounts out of reach is 503', async t => {
+  const { request, address, upstream } = await fixture(t)
+  const headers = { Authorization: `Bearer ${scout.id}:${stk}` }
+  const check = async (response, status, code) => {
+    assert.equal(response.status, status)
+    const { error } = await response.json()
+    assert.deepEqual(Object.keys(error), ['code', 'message', 'hint'])
+    assert.ok(error.code === code && error.message && error.hint, error.code)
+  }
+  await check(await request('/mcp', '{}'), 401, 'unauthorized')
+  await check(await request('/login', 'mcp_slt_unknown'), 401, 'unauthorized')
+  await check(await request('/mcp', '{}', { Origin: 'https://attacker.example' }), 403, 'wrong_address')
+  await check(await request('/mcp?x=1', '{}'), 400, 'query_not_allowed')
+  await check(await request('/nothing', '{}'), 404, 'not_found')
+  const got = await fetch(address() + '/mcp')
+  assert.equal(got.headers.get('allow'), 'POST')
+  await check(got, 405, 'method_not_allowed')
+  await check(await request('/mcp', JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'events/list', params: [] }), headers), 400, 'invalid_params')
+  for (const [answer, status, code] of [[429, 429, 'rate_limited'], [423, 423, 'locked'], [500, 503, 'unavailable'], ['none', 503, 'unavailable'], [418, 502, 'bad_answer']]) {
+    upstream.accountsSays = answer
+    await check(await request('/mcp', '{}', { Authorization: `Bearer ${helper.id}:${stk}` }), status, code)
+  }
 })
 
 test('Ting ownership, pagination and untrusted input', async t => {
@@ -345,6 +478,142 @@ test('Ting revocation stops new webhook deliveries', async t => {
   assert.ok(!callbacks.some(c => c.value.eventId))
 })
 
+const tingAsked = (upstream, who) => upstream.calls.filter(c => c.path === '/v1/me' && c.bearer === 'ting_' + who.uuid).length
+const arrived = (callbacks, ting) => callbacks.filter(c => c.value.eventId === ting.id).length
+
+test('after a sign-out, deliveries go on for at most 30 seconds', async t => {
+  const { rpc, upstream, callbacks, sockets } = await fixture(t)
+  await rpc('events/subscribe', subscription)
+  await rpc('events/subscribe', subscription, helper)
+  const start = Date.now()
+  let now = start
+  t.mock.method(Date, 'now', () => now)
+  const send = who => {
+    const ting = message(who)
+    sockets.get(who.uuid).sendFrame({ op: 'tings', tings: [ting] })
+    return ting
+  }
+  const delivered = async who => {
+    const ting = send(who)
+    await eventually(() => arrived(callbacks, ting))
+  }
+  for (let i = 0; i < 5; i++) await delivered(scout)
+  assert.equal(tingAsked(upstream, scout), 1)
+  upstream.revoked = scout.uuid
+  now = start + 29_900
+  await delivered(scout)
+  assert.equal(tingAsked(upstream, scout), 1)
+  // The good answer about one agent says nothing about another, nor the other way round.
+  await delivered(helper)
+  now = start + 30_000
+  for (let i = 0; i < 2; i++) {
+    const late = send(scout)
+    // A refused answer isn't remembered, not even as a refusal.
+    await eventually(() => tingAsked(upstream, scout) === 2 + i)
+    await delay(30)
+    assert.equal(arrived(callbacks, late), 0)
+  }
+  await delivered(helper)
+})
+
+test('nothing is delivered once the connection of a signed-out agent has ended', { timeout: 10_000 }, async t => {
+  const { rpc, upstream, callbacks, sockets } = await fixture(t)
+  await rpc('events/subscribe', subscription)
+  const socket = sockets.get(scout.uuid)
+  upstream.hookDown = true
+  const ting = message(scout)
+  socket.sendFrame({ op: 'tings', tings: [ting] })
+  await eventually(() => arrived(callbacks, ting) === 1)
+  upstream.revoked = true
+  // The subscription can't even be deleted, so only the question to Ting is left to stop the next try.
+  upstream.readOnly = true
+  upstream.hookDown = false
+  socket.sendFrame({ op: 'paused', reason: 'session_expired' })
+  const asked = tingAsked(upstream, scout)
+  for (let i = 0; i < 60 && tingAsked(upstream, scout) < asked + 2; i++) await delay(100)
+  await delay(50)
+  assert.ok(tingAsked(upstream, scout) >= asked + 2)
+  assert.equal(arrived(callbacks, ting), 1)
+})
+
+test('when Postgres refuses a change, memory does not have it either', async t => {
+  const { rpc, upstream, callbacks, sockets, stored, restart } = await fixture(t)
+  const deliver = async key => {
+    const ting = message(scout)
+    sockets.get(scout.uuid).sendFrame({ op: 'tings', tings: [ting] })
+    await eventually(() => arrived(callbacks, ting))
+    verify(callbacks.at(-1), key)
+    return callbacks.at(-1)
+  }
+  upstream.readOnly = true
+  assert.ok((await rpc('events/subscribe', subscription)).error)
+  assert.equal(sockets.size, 0)
+  assert.equal((await stored()).length, 0)
+  upstream.readOnly = false
+  upstream.answerLost = true
+  assert.ok((await rpc('events/subscribe', subscription)).error)
+  for (let i = 0; i < 50 && (await stored()).length; i++) await delay(10)
+  assert.equal((await stored()).length, 0)
+  const { id } = await rpc('events/subscribe', subscription)
+  assert.equal((await stored()).length, 1)
+  await deliver(secret)
+
+  // A refused renewal keeps the earlier record, here seen by its signing secret.
+  const key = 'whsec_' + randomBytes(32).toString('base64')
+  upstream.readOnly = true
+  assert.ok((await rpc('events/subscribe', { ...subscription, delivery: { ...subscription.delivery, secret: key } })).error)
+  assert.throws(() => verify(callbacks.at(-1), key))
+  assert.equal((await deliver(secret)).headers['webhook-signature'].split(' ').length, 1)
+  const { name, arguments: args, delivery: { mode, url } } = subscription
+  const removal = { name, arguments: args, delivery: { mode, url } }
+  assert.ok((await rpc('events/unsubscribe', removal)).error)
+  assert.equal((await deliver(secret)).headers['X-MCP-Subscription-Id'], id)
+  upstream.readOnly = false
+  await restart()
+  await deliver(secret)
+  await rpc('events/unsubscribe', removal)
+  assert.equal(sockets.size, 0)
+  assert.equal((await stored()).length, 0)
+})
+
+test('a Ting costs no question to the database', async t => {
+  const { rpc, upstream, callbacks, sockets } = await fixture(t)
+  await rpc('events/subscribe', subscription)
+  const query = t.mock.method(db, 'query')
+  const ting = message(scout)
+  sockets.get(scout.uuid).sendFrame({ op: 'tings', tings: [ting] })
+  await eventually(() => arrived(callbacks, ting))
+  assert.equal(query.mock.callCount(), 0)
+  assert.equal(tingAsked(upstream, scout), 1)
+})
+
+test('the log says why a delivery failed, without the address of the webhook', async t => {
+  const { rpc, upstream, sockets } = await fixture(t)
+  await rpc('events/subscribe', subscription)
+  const lines = []
+  t.mock.method(console, 'error', line => lines.push(line))
+  upstream.hookBroken = true
+  sockets.get(scout.uuid).sendFrame({ op: 'tings', tings: [message(scout)] })
+  await eventually(() => lines.length)
+  assert.equal(JSON.parse(lines[0]).message, 'MCP event delivery failed')
+  assert.ok(JSON.parse(lines[0]).reason)
+  assert.doesNotMatch(lines.join(), /secret-route|receiver\.example/)
+})
+
+test('at most 1,000 events wait in memory for polling agents', async t => {
+  const { rpc, sockets } = await fixture(t)
+  const params = { name: 'ting.received', arguments: {} }
+  await rpc('events/poll', params)
+  await rpc('events/poll', params, helper)
+  const [early, late] = [message(scout), message(scout)]
+  sockets.get(scout.uuid).sendFrame({ op: 'tings', tings: [early] })
+  sockets.get(helper.uuid).sendFrame({ op: 'tings', tings: Array.from({ length: 1000 }, () => message(helper)) })
+  await delay(300)
+  sockets.get(scout.uuid).sendFrame({ op: 'tings', tings: [late] })
+  await delay(30)
+  assert.deepEqual((await rpc('events/poll', params)).events.map(e => e.eventId), [late.id])
+})
+
 test('expired CLI tickets and stored webhook subscriptions stay expired', async t => {
   const { call, rpc, request, sockets, restart } = await fixture(t)
   const ticket = JSON.parse((await call('silicon_slt')).content[0].text)
@@ -372,6 +641,91 @@ test('a dropped Ting socket reconnects and resumes the same subscription', async
   verify(callbacks[1])
 })
 
+// A Ting that comes while nobody is connected is only in the inbox, newest first.
+const missed = (upstream, who, data = {}) => {
+  const ting = message(who)
+  Object.assign(ting.data, data)
+  upstream.items.unshift(ting)
+  return ting
+}
+
+test('Tings from a break of the connection arrive once, the oldest first', async t => {
+  const { rpc, upstream, callbacks, sockets } = await fixture(t)
+  await rpc('events/subscribe', subscription)
+  await rpc('events/subscribe', subscription, helper)
+  const socket = sockets.get(scout.uuid)
+  const live = missed(upstream, scout)
+  socket.sendFrame({ op: 'tings', tings: [live] })
+  await eventually(() => arrived(callbacks, live))
+  socket.close()
+  const tings = [missed(upstream, scout), missed(upstream, scout), missed(upstream, scout)]
+  const quiet = missed(upstream, scout)
+  quiet.silent = true
+  await eventually(() => arrived(callbacks, tings[2]))
+  // Ting can also send one of them over the new connection.
+  sockets.get(scout.uuid).sendFrame({ op: 'tings', tings: [tings[2]] })
+  await delay(50)
+  assert.deepEqual(callbacks.map(c => c.value.eventId).filter(Boolean), [live, ...tings].map(ting => ting.id))
+  assert.ok(callbacks.every(c => c.value.data?.for !== helper.uuid))
+})
+
+test('a break is caught up even when Ting does not answer at first', { timeout: 10_000 }, async t => {
+  const { rpc, upstream, callbacks, sockets } = await fixture(t)
+  await rpc('events/subscribe', subscription)
+  upstream.inboxDown = true
+  sockets.get(scout.uuid).close()
+  const ting = missed(upstream, scout)
+  await eventually(() => upstream.inboxDown === 'asked')
+  upstream.inboxDown = false
+  for (let i = 0; i < 50 && !arrived(callbacks, ting); i++) await delay(100)
+  assert.equal(arrived(callbacks, ting), 1)
+})
+
+test('Tings from a restart arrive, and only the moment is saved', async t => {
+  const { rpc, upstream, callbacks, start, stop, moment } = await fixture(t)
+  await rpc('events/subscribe', subscription)
+  const before = Date.now()
+  await stop()
+  const row = await moment()
+  assert.deepEqual(Object.keys(row).sort(), ['at', 'services'])
+  assert.ok(row.at >= before && row.at <= Date.now())
+  const ting = missed(upstream, scout, { text: 'away' })
+  await start()
+  await eventually(() => arrived(callbacks, ting))
+  verify(callbacks.at(-1))
+  assert.equal(callbacks.at(-1).value.data.data.text, 'away')
+})
+
+test('a restart during an outage of Ting loses nothing', { timeout: 10_000 }, async t => {
+  const { rpc, upstream, callbacks, sockets, start, stop, moment } = await fixture(t)
+  await rpc('events/subscribe', subscription)
+  const connected = Date.now()
+  upstream.inboxDown = true
+  sockets.get(scout.uuid).close()
+  const ting = missed(upstream, scout)
+  await eventually(() => upstream.inboxDown === 'asked')
+  await stop()
+  assert.ok((await moment()).at <= connected)
+  upstream.inboxDown = false
+  await start()
+  await eventually(() => arrived(callbacks, ting))
+})
+
+test('nothing arrives at an agent that signed out while the service was away', async t => {
+  const { rpc, upstream, callbacks, start, stop, stored } = await fixture(t)
+  await rpc('events/subscribe', subscription)
+  await rpc('events/subscribe', subscription, helper)
+  await stop()
+  upstream.revoked = scout.uuid
+  const [gone, stays] = [missed(upstream, scout), missed(upstream, helper)]
+  await start()
+  await eventually(() => arrived(callbacks, stays))
+  for (let i = 0; i < 50 && (await stored()).length > 1; i++) await delay(10)
+  assert.equal((await stored()).length, 1)
+  await delay(50)
+  assert.equal(arrived(callbacks, gone), 0)
+})
+
 test('addresses: flag, then environment, then default, and https only', () => {
   assert.deepEqual(endpoints(), defaults)
   const env = { SILICON_ACCOUNTS_BACKEND_URL: 'https://accounts.example/', SILICON_TING_BACKEND_URL: '' }
@@ -395,10 +749,10 @@ test('answers only to its own address, and hands out its own addresses', async t
   // The name of the versions before 0.2 keeps working next to the new one, and only there.
   assert.deepEqual(hosts(defaults.core).slice(0, 2), ['backend.core.teamofsilicons.com', 'core.teamofsilicons.com'])
   // Kubernetes and the load balancer ask with the address of the pod.
-  for (const path of ['/healthz', '/readyz']) {
+  for (const path of ['/healthz', '/health', '/readyz']) {
     const { status, text } = await as('10.0.0.7:8080', path)
     assert.equal(status, 200)
-    assert.deepEqual(JSON.parse(text), { status: 'ok', version: packageVersion, commit: 'unknown' })
+    assert.equal(text, 'ok')
   }
   const helper = (await as('core.example', '/login.py')).text
   assert.ok(helper.includes('CORE = "https://core.example"') && helper.includes(`ACCOUNTS = "${service}"`))
@@ -463,6 +817,8 @@ test('login.py signs the agent in, as silicon-accounts itself reports', async t 
   const { login, status, service, file } = await computer(t)
   assert.match((await login({ accounts: '' })).err, /Unexpected Silicon account/)
   assert.match((await login({ accounts: 'http://accounts.example' })).err, /https address/)
+  for (const accounts of ['https://accounts.example/v1', 'https://user:pass@accounts.example'])
+    assert.match((await login({ accounts })).err, /https address/)
   assert.equal(await status(), false)
   assert.match((await login()).out, /Installed Accounts session/)
   assert.deepEqual(await status(), signedIn(service))
@@ -542,53 +898,14 @@ test('stopping finishes a running request and ends open event streams', { timeou
   })
   await eventually(() => sockets.size === 1)
   upstream.slow = 500
-  const running = call('silicon_whoami')
-  await delay(100)
   const started = Date.now()
+  // An app token is always asked for live, so this one waits for Accounts.
+  const running = call('silicon_slt', { app_id: 'briefcase' })
+  await delay(100)
   await stop()
-  assert.ok(Date.now() - started < 5000)
-  assert.equal(JSON.parse((await running).content[0].text).id, scout.id)
+  const took = Date.now() - started
+  assert.ok(took >= 500 && took < 5000)
+  assert.equal(JSON.parse((await running).content[0].text).app_id, 'briefcase')
   await stream.text().catch(() => {})
   assert.equal(sockets.size, 0)
-})
-
-// Written by src/store.js of 0.1 (8184d09) with a key of 32 times the byte 7.
-const oldRecord = 'lOtDpI+DslueYmK8IzNZMQkQh9uLvqFTM3mijwoXHJomRk/fvvzNICCXQKE46qqpvomnQvxK0Ah02AgM3/W73SWFdzOd2PxPYfbo3RPNHBqebTxBDnZWVsfWjnpBFYiB8W2a6OdjHybGhf4rf1iaWngxiWX0SwyuYsDVz0dQkYGGGJb43wIs0QMSD0rLOEQSYUEj/wq7k/6QnJpxqfDk4HGOLHnQAhCZn8jJxeTp3IwRr5RU25bLgNE='
-
-test('move-data copies the old file once, compares it, and stops at a difference', async t => {
-  const from = mkdtempSync(join(tmpdir(), 'silicon-core-old-'))
-  const where = 'move-data ' + randomUUID()
-  t.after(async () => {
-    rmSync(from, { recursive: true })
-    await db.query('DELETE FROM subscriptions WHERE services = $1', [where])
-  })
-  const vault = new Vault(Buffer.alloc(32, 7))
-  const move = (options = {}) => moveData({ from, db, vault, services: where, ...options })
-  await assert.rejects(move(), /subscriptions.sqlite is missing/)
-
-  const old = new DatabaseSync(join(from, 'subscriptions.sqlite'))
-  old.exec('CREATE TABLE subscriptions (id TEXT PRIMARY KEY, payload BLOB NOT NULL)')
-  const add = (id, payload) => old.prepare('INSERT INTO subscriptions VALUES (?, ?)').run(id, payload)
-  add('sub_old', Buffer.from(oldRecord, 'base64'))
-  for (const id of ['Z', 'a', 'é🌿', 'x'.repeat(300)]) add(id, vault.seal(id, { id, name: 'ting.received', long: 'ö'.repeat(5000) }))
-  const before = readFileSync(join(from, 'subscriptions.sqlite'))
-
-  await assert.rejects(move({ vault: new Vault(randomBytes(32)) }), /does not open old record 1 of 5/)
-  const store = new Subscriptions(db, vault, where, () => 'ting')
-  assert.equal(await store.get('sub_old'), undefined)
-  const first = await move()
-  assert.deepEqual([first.old, first.copied, first.already_there], [5, 5, 0])
-  assert.deepEqual({ ...await move(), copied: 5, already_there: 0 }, first)
-  const record = await store.get('sub_old')
-  assert.equal(record.session, 'ting_old')
-  assert.equal(record.note, 'ünï 🌿')
-  assert.deepEqual(readFileSync(join(from, 'subscriptions.sqlite')), before)
-
-  // Something newer in the new database is never replaced.
-  await store.put({ ...record, principal: 'p', note: 'newer' })
-  add('late', vault.seal('late', { id: 'late' }))
-  await assert.rejects(move(), /differs from the old data/)
-  assert.equal((await store.get('sub_old')).note, 'newer')
-  assert.equal(await store.get('late'), undefined)
-  old.close()
 })

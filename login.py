@@ -20,12 +20,14 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def backend(flag, name, default):
-    url = (flag or os.environ.get(name) or default).rstrip("/")
+    url = flag or os.environ.get(name) or default
     parts = urllib.parse.urlsplit(url)
-    if parts.scheme != "https" and (parts.scheme, parts.hostname) not in (
-            ("http", "localhost"), ("http", "127.0.0.1"), ("http", "::1")):
+    if (not parts.hostname or parts.username or parts.password or parts.query or parts.fragment or
+            parts.path not in ("", "/") or
+            (parts.scheme != "https" and (parts.scheme, parts.hostname) not in (
+                ("http", "localhost"), ("http", "127.0.0.1"), ("http", "::1")))):
         sys.exit("Use an https address. http works for localhost only.")
-    return url
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, "", "", ""))
 
 
 def visible(accounts, account):

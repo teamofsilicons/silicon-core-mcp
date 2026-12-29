@@ -15,13 +15,30 @@ async function request(url, token, body, headers = {}) {
   const response = await fetch(url, {
     method: body ? 'POST' : 'GET', headers, body: JSON.stringify(body),
     redirect: 'error', signal: AbortSignal.timeout(10_000),
-  })
+  }).catch(() => { throw new ServiceError(503) })
   if (!response.ok) {
     await response.body?.cancel()
-    throw new ServiceError(response.status)
+    throw new ServiceError(response.status >= 500 ? 503 : response.status)
   }
   return response.json()
 }
+
+// Remembers a good answer for so many milliseconds, counted from the question. Who asks while it is on its way gets the same one.
+// A refusal or an error is never remembered: the next one asks again.
+export function remember(ms, ask) {
+  let asked, answer
+  return () => {
+    if (asked === undefined || Date.now() - asked >= ms || Date.now() < asked) {
+      const mine = answer = ask()
+      asked = Date.now()
+      mine.catch(() => { if (answer === mine) asked = undefined })
+    }
+    return answer
+  }
+}
+
+// Accounts said no. An error of its own, no answer at all, or "too many requests" says nothing about the sign-in.
+const refused = ({ status }) => status >= 400 && status < 500 && status !== 429
 
 const profile = z.object({
   uuid: z.uuid(), id: z.string().startsWith('si:'), kind: z.literal('silicon'),
@@ -39,6 +56,7 @@ function credentials(headers) {
 
 export class Silicon {
   #logins = new Map()
+  #refreshes = new Map()
   #ting = new Map()
 
   constructor(accounts, ting, tickets) {
@@ -47,31 +65,69 @@ export class Silicon {
     this.tickets = tickets
   }
 
+  // Refresh tokens stay in memory only. An agent that is silent for a day signs in again.
+  #keepRefresh(key, { token, ...rest }) {
+    if (!token) return
+    const entry = { token, ...rest, operation: randomUUID() }
+    this.#refreshes.set(key, entry)
+    setTimeout(() => { if (this.#refreshes.get(key) === entry) this.#refreshes.delete(key) }, 24 * 60 * 60 * 1000).unref()
+  }
+
+  async #tokens(key, id, stk) {
+    const old = this.#refreshes.get(key)
+    this.#refreshes.delete(key)
+    if (old) {
+      try {
+        const tokens = await request(this.accounts + '/v1/oauth/token', null,
+          { grant_type: 'refresh_token', client_id: 'silicon-accounts', refresh_token: old.token }, { 'Idempotency-Key': old.operation })
+        return { tokens, account: old.account, signedIn: old.signedIn }
+      } catch (error) {
+        if (!refused(error)) {
+          // Accounts may have done it, and only the answer got lost. The same key makes the next try the same operation.
+          this.#refreshes.set(key, old)
+          throw error
+        }
+      }
+    }
+    const tokens = await request(this.accounts + '/v1/silicons/login', null, {
+      id, stk, client_label: 'Silicon Core MCP / Accounts CLI',
+    })
+    return { tokens, account: profile.parse(tokens.account), signedIn: new Date().toISOString() }
+  }
+
+  async #signIn(key, id, stk) {
+    const { tokens, account, signedIn } = await this.#tokens(key, id, stk)
+    if (account.id !== id || !tokens.access_token || !(tokens.expires_in > 0)) throw new ServiceError()
+    const expires = tokens.access_token_expires_at ?? new Date(Date.now() + tokens.expires_in * 1000).toISOString()
+    // Leave the ticket lifetime and the CLI's one-minute refresh margin.
+    const ttl = Date.parse(expires) - Date.now() - 180_000
+    if (!(ttl > 0)) throw new ServiceError()
+    const expiry = setTimeout(() => {
+      this.#logins.delete(key)
+      this.#keepRefresh(key, { token: tokens.refresh_token, account, signedIn })
+    }, ttl).unref()
+    // For reads. Whatever hands out a sign-in, an app token or /login, asks Accounts itself.
+    const whoami = remember(180_000, async () => {
+      const me = profile.parse(await request(this.accounts + '/v1/me', tokens.access_token))
+      if (me.uuid !== account.uuid || me.id !== id) throw new ServiceError(401)
+      return me
+    })
+    return { account, tokens, expires, signedIn, expiry, whoami }
+  }
+
   async authenticate(headers) {
     const { id, stk } = credentials(headers)
     const key = createHash('sha256').update(id + ':' + stk).digest('hex')
     let login = this.#logins.get(key)
     if (!login) {
-      login = request(this.accounts + '/v1/silicons/login', null, {
-        id, stk, client_label: 'Silicon Core MCP / Accounts CLI',
-      }).then(tokens => {
-        const account = profile.parse(tokens.account)
-        if (account.id !== id || !tokens.access_token || !(tokens.expires_in > 0)) throw new ServiceError()
-        const expires = tokens.access_token_expires_at ?? new Date(Date.now() + tokens.expires_in * 1000).toISOString()
-        // Leave the ticket lifetime and the CLI's one-minute refresh margin.
-        const ttl = Date.parse(expires) - Date.now() - 180_000
-        if (!(ttl > 0)) throw new ServiceError()
-        const expiry = setTimeout(() => this.#logins.delete(key), ttl).unref()
-        return { account, tokens, expires, signedIn: new Date().toISOString(), expiry }
-      })
+      login = this.#signIn(key, id, stk)
       this.#logins.set(key, login)
     }
     let session
     try {
       session = await login
       const access = session.tokens.access_token
-      const me = profile.parse(await request(this.accounts + '/v1/me', access))
-      if (me.uuid !== session.account.uuid || me.id !== id) throw new ServiceError(401)
+      const me = await session.whoami()
       return {
         me, access,
         issueTicket: async () => {
@@ -87,7 +143,7 @@ export class Silicon {
         },
       }
     } catch (error) {
-      if (this.#logins.get(key) === login) {
+      if (this.#logins.get(key) === login && (!session || refused(error))) {
         this.#logins.delete(key)
         clearTimeout(session?.expiry)
       }
@@ -101,7 +157,7 @@ export class Silicon {
     const { account, tokens, expires, signedIn } = session
     const me = profile.parse(await request(this.accounts + '/v1/me', tokens.access_token))
     if (me.uuid !== account.uuid || me.id !== account.id) throw new ServiceError(401)
-    // shortcut: Accounts CLI 0.8 has no first-party SLT grant, retire when it accepts one.
+    // shortcut: Accounts CLI 0.9 has no first-party SLT grant, retire when it accepts one.
     return {
       url: this.accounts, kind: me.kind, account: me, method: 'silicon_stk',
       access_token: tokens.access_token, refresh_token: tokens.refresh_token,
@@ -152,6 +208,11 @@ export class Silicon {
       this.#ting.delete(auth.me.uuid)
       return request(this.ting + '/v1/inbox' + path, await this.tingSession(auth))
     }
+  }
+
+  // What a connection would have brought: unread and not silent, newest first.
+  history(token, cursor) {
+    return request(this.ting + '/v1/inbox?' + new URLSearchParams({ read: false, silent: false, limit: 100, ...cursor && { cursor } }), token)
   }
 
   async checkTing(uuid, token) {

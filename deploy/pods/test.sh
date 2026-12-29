@@ -56,8 +56,8 @@ pod=(--network "$name" --user 65532:65532 --read-only --tmpfs /tmp:size=16m --ca
 run() { docker run --rm "${pod[@]}" "$@"; }
 start() { docker run -d --name "$name-core" --network-alias core "${pod[@]}" "$image" serve >/dev/null; step ready; }
 step() {
-  docker run --rm --network "$name" -v "$PWD/test:/test:ro" -v "$work/state:/state" -v "$work/certs/ca.pem:/certificates/rds.pem:ro" \
-    -e "DATABASE_URL=$database" -e "COMMIT=${COMMIT:-}" --entrypoint /nodejs/bin/node "$image" --disable-warning=ExperimentalWarning /test/check.mjs "$1"
+  docker run --rm --network "$name" -v "$PWD/test:/test:ro" -v "$work/state:/state" \
+    --entrypoint /nodejs/bin/node "$image" /test/check.mjs "$1"
 }
 stop() {
   local begin=$SECONDS
@@ -79,26 +79,24 @@ run "$image" migrate
 echo "ok   migrate, twice, and only with the right certificate"
 
 start
+# The log says which version runs. COMMIT can be set to check it.
+docker logs "$name-core" 2>&1 | grep -q "\"commit\":\"${COMMIT:-}" || { echo "the log does not name the commit"; exit 1; }
 step outside
 step subscribe
 step crowd
 echo "     memory: $(docker stats --no-stream --format '{{.MemUsage}}' "$name-core"), highest $(cat "/sys/fs/cgroup/system.slice/docker-$(docker inspect -f '{{.Id}}' "$name-core").scope/memory.peak" 2>/dev/null || echo unknown) bytes"
 stop
 
-step old-file
-move() { run -v "$work/state/old:/old:ro" "$@" "$image" move-data --from /old; }
-if move -e "MCP_STORAGE_KEY=$(openssl rand -hex 32)"; then echo "move-data accepted a wrong key"; exit 1; fi
-move
-move
-echo "ok   move-data, twice, and only with the right key"
-
+step missed
 start
 step restored
 docker kill "$name-core" >/dev/null
 docker rm "$name-core" >/dev/null
 echo "ok   killed"
+step missed
 start
 step again
+step caught-up
 
 step running &
 for _ in $(seq 100); do [ -e "$work/state/running" ] && break; sleep 0.1; done
