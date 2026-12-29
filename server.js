@@ -1,7 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { setTimeout as delay } from 'node:timers/promises'
-import { parseArgs } from 'node:util'
 import { toNodeHandler } from '@modelcontextprotocol/node'
 import { hostHeaderValidationResponse, originValidationResponse } from '@modelcontextprotocol/server'
 import { Silicon } from './src/silicon.js'
@@ -99,8 +98,7 @@ export async function createApp({ urls = defaults, db, vault, sender }) {
 }
 
 async function main([command, ...args]) {
-  if (!['serve', 'migrate', 'move-data'].includes(command))
-    throw new Error('Usage: node server.js serve | migrate | move-data --from FOLDER')
+  if (!['serve', 'migrate'].includes(command)) throw new Error('Usage: node server.js serve | migrate')
   const { DATABASE_URL, MCP_STORAGE_KEY: key, HOST = '127.0.0.1', PORT = 8787 } = process.env
   const db = connect(DATABASE_URL, Number(process.env.DATABASE_MAX_CONNECTIONS || 5))
   if (command === 'migrate') {
@@ -110,13 +108,6 @@ async function main([command, ...args]) {
   }
   if (!/^[0-9a-f]{64}$/i.test(key ?? '')) throw new Error('Set MCP_STORAGE_KEY to 32 random bytes in hex')
   const vault = new Vault(Buffer.from(key, 'hex'))
-  if (command === 'move-data') {
-    const { values: { from } } = parseArgs({ args, options: { from: { type: 'string' } } })
-    if (!from) throw new Error('move-data needs --from FOLDER')
-    const { moveData } = await import('./src/move.js')
-    log('info', 'Copied and compared', await moveData({ from, db, vault, services: services(endpoints([], process.env)) }))
-    return db.end()
-  }
   const app = await createApp({ urls: endpoints(args, process.env), db, vault })
   for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, async () => {
     log('info', 'Stopping')

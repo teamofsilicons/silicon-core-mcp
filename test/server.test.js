@@ -8,13 +8,11 @@ import {
 import { createServer, get } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import { after, before, test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createApp } from '../server.js'
 import { defaults, endpoints, hosts } from '../src/endpoints.js'
-import { moveData } from '../src/move.js'
-import { connect, migrate, services, Subscriptions, Vault } from '../src/store.js'
+import { connect, migrate, services, Vault } from '../src/store.js'
 
 const { version: packageVersion } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 // An empty Postgres that these tests may fill, for example postgres://postgres:postgres@localhost:5432/postgres
@@ -550,45 +548,4 @@ test('stopping finishes a running request and ends open event streams', { timeou
   assert.equal(JSON.parse((await running).content[0].text).id, scout.id)
   await stream.text().catch(() => {})
   assert.equal(sockets.size, 0)
-})
-
-// Written by src/store.js of 0.1 (8184d09) with a key of 32 times the byte 7.
-const oldRecord = 'lOtDpI+DslueYmK8IzNZMQkQh9uLvqFTM3mijwoXHJomRk/fvvzNICCXQKE46qqpvomnQvxK0Ah02AgM3/W73SWFdzOd2PxPYfbo3RPNHBqebTxBDnZWVsfWjnpBFYiB8W2a6OdjHybGhf4rf1iaWngxiWX0SwyuYsDVz0dQkYGGGJb43wIs0QMSD0rLOEQSYUEj/wq7k/6QnJpxqfDk4HGOLHnQAhCZn8jJxeTp3IwRr5RU25bLgNE='
-
-test('move-data copies the old file once, compares it, and stops at a difference', async t => {
-  const from = mkdtempSync(join(tmpdir(), 'silicon-core-old-'))
-  const where = 'move-data ' + randomUUID()
-  t.after(async () => {
-    rmSync(from, { recursive: true })
-    await db.query('DELETE FROM subscriptions WHERE services = $1', [where])
-  })
-  const vault = new Vault(Buffer.alloc(32, 7))
-  const move = (options = {}) => moveData({ from, db, vault, services: where, ...options })
-  await assert.rejects(move(), /subscriptions.sqlite is missing/)
-
-  const old = new DatabaseSync(join(from, 'subscriptions.sqlite'))
-  old.exec('CREATE TABLE subscriptions (id TEXT PRIMARY KEY, payload BLOB NOT NULL)')
-  const add = (id, payload) => old.prepare('INSERT INTO subscriptions VALUES (?, ?)').run(id, payload)
-  add('sub_old', Buffer.from(oldRecord, 'base64'))
-  for (const id of ['Z', 'a', 'é🌿', 'x'.repeat(300)]) add(id, vault.seal(id, { id, name: 'ting.received', long: 'ö'.repeat(5000) }))
-  const before = readFileSync(join(from, 'subscriptions.sqlite'))
-
-  await assert.rejects(move({ vault: new Vault(randomBytes(32)) }), /does not open old record 1 of 5/)
-  const store = new Subscriptions(db, vault, where, () => 'ting')
-  assert.equal(await store.get('sub_old'), undefined)
-  const first = await move()
-  assert.deepEqual([first.old, first.copied, first.already_there], [5, 5, 0])
-  assert.deepEqual({ ...await move(), copied: 5, already_there: 0 }, first)
-  const record = await store.get('sub_old')
-  assert.equal(record.session, 'ting_old')
-  assert.equal(record.note, 'ünï 🌿')
-  assert.deepEqual(readFileSync(join(from, 'subscriptions.sqlite')), before)
-
-  // Something newer in the new database is never replaced.
-  await store.put({ ...record, principal: 'p', note: 'newer' })
-  add('late', vault.seal('late', { id: 'late' }))
-  await assert.rejects(move(), /differs from the old data/)
-  assert.equal((await store.get('sub_old')).note, 'newer')
-  assert.equal(await store.get('late'), undefined)
-  old.close()
 })

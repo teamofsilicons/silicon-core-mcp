@@ -1,11 +1,9 @@
 // One step of deploy/pods/test.sh, run inside the closed test network: check.mjs STEP. It ends with an error if something is wrong.
 import assert from 'node:assert/strict'
 import { createHmac } from 'node:crypto'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { request as http } from 'node:http'
-import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
-import pg from '/app/node_modules/pg/lib/index.js'
 
 const secret = 'whsec_' + Buffer.alloc(32, 9).toString('base64')
 const subscription = { name: 'ting.received', arguments: { type: 'dm.syncChanged' }, delivery: { mode: 'webhook', url: 'https://hooks.example.com/callback', secret } }
@@ -94,21 +92,6 @@ const steps = {
     save('subscription', id)
     save('ticket', (await tool('silicon_slt')).slt)
   },
-  // Puts the saved subscription into a file like the one of the versions before 0.2, and empties the table.
-  async 'old-file'() {
-    // The service has stopped. Whoever signs in after this does it because of the restart.
-    save('logins', (await standIns('/state')).logins)
-    const db = new pg.Client(process.env.DATABASE_URL)
-    await db.connect()
-    const { rows } = await db.query('DELETE FROM subscriptions RETURNING id, payload')
-    await db.end()
-    assert.equal(rows.length, 1)
-    mkdirSync('/state/old')
-    const old = new DatabaseSync('/state/old/subscriptions.sqlite')
-    old.exec('CREATE TABLE subscriptions (id TEXT PRIMARY KEY, payload BLOB NOT NULL)')
-    for (const { id, payload } of rows) old.prepare('INSERT INTO subscriptions VALUES (?, ?)').run(id, payload)
-    old.close()
-  },
   // Nobody signs in again: the subscription works by itself after the start, and so does the ticket from before.
   async restored() {
     assert.equal(await delivery('after the restart'), saved('subscription'))
@@ -120,10 +103,12 @@ const steps = {
   async again() {
     assert.equal(await delivery('again'), saved('subscription'))
   },
+  // The last step before the stop. Whoever signs in after it does so because of the restart.
   async crowd() {
     await Promise.all(Array.from({ length: 30 }, async () => {
       for (let i = 0; i < 10; i++) assert.equal((await tool('silicon_whoami')).id, 'si:scout')
     }))
+    save('logins', (await standIns('/state')).logins)
   },
   // test.sh stops the copy while this request waits for Accounts.
   async running() {

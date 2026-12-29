@@ -125,7 +125,6 @@ This is one Node.js process with no build step. Agents' hosts call it. It calls 
 3. `src/mcp.js` answers the MCP call. It defines the five tools and the guide resource, and supports both the older and the newer MCP handshake.
 4. For event subscriptions, `src/events.js` opens one Ting WebSocket per Silicon, filters what arrives and delivers it to the host's webhook or open stream.
 5. `src/store.js` saves webhook subscriptions and one-use login tickets in Postgres, encrypted, so they survive a restart.
-6. `src/move.js` copies the subscriptions of versions before 0.2, which kept them in a SQLite file.
 
 | Address | What it does |
 | --- | --- |
@@ -191,7 +190,7 @@ This service has no saved settings and no website.
 
 ### Production
 
-The service runs as one pod in our Kubernetes cluster. [`deploy/pods/README.md`](deploy/pods/README.md) explains the image, the settings, the tests of the finished image and how the old data moved. A merge to `main` builds and tests the image.
+The service runs as one pod in our Kubernetes cluster. [`deploy/pods/README.md`](deploy/pods/README.md) explains the image, the settings and the tests of the finished image. A merge to `main` builds and tests the image.
 
 Rows in `subscriptions` contain callback details and Ting sign-ins. Keep a secure backup of `MCP_STORAGE_KEY` apart from the database. Never commit credentials or log request headers or bodies.
 

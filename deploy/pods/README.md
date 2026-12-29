@@ -8,15 +8,8 @@ A pod is one running copy of a program in its own small box. Kubernetes starts a
 | --- | --- |
 | `serve` | The service, on port 8080 |
 | `migrate` | Prepares the database. Runs before each update, and again does no harm |
-| `move-data --from FOLDER` | Copies `subscriptions.sqlite` of the versions before 0.2 from that folder |
 
-## How the old data moves
-
-1. The old service has stopped, so nothing changes any more. Take its `subscriptions.sqlite` and its `MCP_STORAGE_KEY`, both unchanged.
-2. `migrate`, then `move-data`. It only reads the old file, checks that the key opens every record, copies them in one step and compares the checksums. At any difference it stops, and nothing was changed.
-3. Start the service. It connects to Ting for every saved subscription by itself.
-
-A subscription ends 24 hours after its host last renewed it. Those that ran out in the meantime are deleted at the start, and their hosts subscribe again.
+A subscription ends 24 hours after its host last renewed it. Those that ran out while the service was away are deleted at the start, and their hosts subscribe again.
 
 ## Test a finished image
 
@@ -28,7 +21,7 @@ A subscription ends 24 hours after its host last renewed it. Those that ran out 
 | `outside` | Health checks work under any name, the rest only under the new and the old address. Without a sign-in the answer is 401 |
 | `subscribe` | A Ting arrives once at the webhook, with the right signature |
 | `crowd` | 300 calls, 30 at a time |
-| stop, `move-data`, start, `restored` | The subscription comes from an old file and delivers without a new sign-in. A login ticket from before the stop works once |
+| stop, start, `restored` | The subscription delivers without a new sign-in. A login ticket from before the stop works once |
 | kill, start, `again` | The same after a crash |
 | `running` | A request that runs while the copy is told to stop still gets its answer |
 | `no-database` | `/readyz` says 503 and `/healthz` stays 200 until the database is back. Then everything works again |
