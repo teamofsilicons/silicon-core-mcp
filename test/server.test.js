@@ -461,6 +461,8 @@ test('login.py signs the agent in, as silicon-accounts itself reports', async t 
   const { login, status, service, file } = await computer(t)
   assert.match((await login({ accounts: '' })).err, /Unexpected Silicon account/)
   assert.match((await login({ accounts: 'http://accounts.example' })).err, /https address/)
+  for (const accounts of ['https://accounts.example/v1', 'https://user:pass@accounts.example'])
+    assert.match((await login({ accounts })).err, /https address/)
   assert.equal(await status(), false)
   assert.match((await login()).out, /Installed Accounts session/)
   assert.deepEqual(await status(), signedIn(service))
