@@ -58,16 +58,25 @@ async function fixture(t, { realSender = false } = {}) {
     for await (const part of req) data += part
     const input = data && JSON.parse(data)
     const bearer = req.headers.authorization?.slice(7)
-    upstream.calls.push({ path: url.pathname, params: url.searchParams, input, bearer })
+    upstream.calls.push({ path: url.pathname, params: url.searchParams, input, bearer, key: req.headers['idempotency-key'] })
     if (upstream.slow) await delay(upstream.slow)
     function reply(value, status = 200) {
       res.writeHead(status, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify(value))
     }
     const account = accounts.find(a => a.id === input?.id || bearer?.endsWith(a.uuid) || input?.slt === 'slt_ting_' + a.uuid)
-    if (url.pathname === '/v1/silicons/login' && account && input.stk === stk)
-      return reply({ account, access_token: 'access_' + account.uuid, refresh_token: 'refresh_secret', expires_in: 1800 })
-    if (account && bearer === 'access_' + account.uuid && !upstream.denied) {
+    if (url.pathname === '/v1/silicons/login' && account && input.stk === stk && !upstream.loginRefused) {
+      upstream.refresh = { token: 'refresh_secret', uuid: account.uuid }
+      return reply({ account, access_token: 'access_' + account.uuid, refresh_token: 'refresh_secret', expires_in: upstream.life ?? 1800 })
+    }
+    if (url.pathname === '/v1/oauth/token') {
+      if (upstream.refreshStatus) return reply({ error: 'invalid_grant' }, upstream.refreshStatus)
+      if (input.grant_type !== 'refresh_token' || input.client_id !== 'silicon-accounts' || input.refresh_token !== upstream.refresh.token)
+        return reply({ error: 'invalid_grant' }, 400)
+      upstream.refresh.token = 'refresh_secret_' + randomUUID()
+      return reply({ access_token: 'access_' + upstream.refresh.uuid, refresh_token: upstream.refresh.token, expires_in: upstream.life ?? 1800 })
+    }
+    if (account && bearer === 'access_' + account.uuid && ![true, account.uuid].includes(upstream.denied)) {
       if (url.pathname === '/v1/me') return reply(account)
       if (url.pathname === '/v1/me/short-lived-tokens')
         return reply({ slt: 'slt_' + input.app_id + '_' + account.uuid, app_id: input.app_id, expires_at: new Date(Date.now() + 120000) })
@@ -228,8 +237,84 @@ test('authenticated discovery, guide, one-time CLI sign-in and app SLTs', async 
   assert.equal(session.account.uuid, scout.uuid)
   assert.equal(session.refresh_token, 'refresh_secret')
   assert.equal(JSON.parse((await call('silicon_slt', { app_id: 'briefcase' })).content[0].text).slt, 'slt_briefcase_' + scout.uuid)
-  upstream.denied = true
-  assert.equal((await call('silicon_whoami')).status, 401)
+})
+
+const asked = (upstream, path) => upstream.calls.filter(c => c.path === path).length
+
+test('after a sign-out, reads and polls answer for at most 3 minutes, app tokens and /login not at all', async t => {
+  const { rpc, call, request, upstream } = await fixture(t)
+  const start = Date.now()
+  let now = start
+  t.mock.method(Date, 'now', () => now)
+  const poll = who => rpc('events/poll', { name: 'ting.received', arguments: {} }, who)
+  const { slt } = JSON.parse((await call('silicon_slt')).content[0].text)
+  await call('silicon_whoami')
+  assert.ok((await poll(scout)).events)
+  const questions = asked(upstream, '/v1/me')
+  for (let i = 0; i < 5; i++) assert.equal(JSON.parse((await call('silicon_whoami')).content[0].text).id, scout.id)
+  assert.equal(asked(upstream, '/v1/me'), questions)
+  upstream.denied = scout.uuid
+  assert.equal((await call('silicon_slt', { app_id: 'briefcase' })).isError, true)
+  assert.equal((await request('/login', slt)).status, 401)
+  // The good answer is only for this ID with this STK.
+  const other = await request('/mcp', '{}', { Authorization: `Bearer ${scout.id}:stk-00000000` })
+  assert.equal(other.status, 401)
+  now = start + 179_900
+  assert.equal(JSON.parse((await call('silicon_whoami')).content[0].text).id, scout.id)
+  assert.ok((await poll(scout)).events)
+  assert.equal(JSON.parse((await call('silicon_whoami', {}, helper)).content[0].text).id, helper.id)
+  now = start + 180_000
+  assert.equal((await poll(scout)).status, 401)
+  // A refusal isn't turned into a good answer, and says nothing about another agent.
+  for (let i = 0; i < 2; i++) assert.equal((await call('silicon_whoami')).status, 401)
+  assert.equal(JSON.parse((await call('silicon_whoami', {}, helper)).content[0].text).id, helper.id)
+  upstream.denied = false
+  assert.equal(JSON.parse((await call('silicon_whoami')).content[0].text).id, scout.id)
+})
+
+test('an agent signs in once and is refreshed after that', async t => {
+  const { call, request, upstream, stored } = await fixture(t)
+  const lines = []
+  for (const name of ['log', 'error']) t.mock.method(console, name, line => lines.push(line))
+  const whoami = async () => (await call('silicon_whoami')).content?.[0].text.includes(scout.id) ?? false
+  // Core forgets a token three minutes before its end, here after 200 ms.
+  upstream.life = 180.2
+  assert.ok(await whoami())
+  for (let i = 1; i <= 2; i++) {
+    await delay(250)
+    assert.deepEqual(await Promise.all([1, 2, 3].map(whoami)), [true, true, true])
+    assert.deepEqual([asked(upstream, '/v1/silicons/login'), asked(upstream, '/v1/oauth/token')], [1, i])
+  }
+  // Without an answer the same operation is tried again, with the same key.
+  upstream.refreshStatus = 503
+  await delay(250)
+  assert.equal(await whoami(), false)
+  upstream.refreshStatus = undefined
+  assert.ok(await whoami())
+  const [failed, repeated] = upstream.calls.filter(c => c.path === '/v1/oauth/token').slice(-2)
+  assert.ok(failed.key)
+  assert.deepEqual([repeated.key, repeated.input], [failed.key, failed.input])
+  assert.equal(asked(upstream, '/v1/silicons/login'), 1)
+  // A refused refresh means one new sign-in.
+  upstream.refreshStatus = 400
+  await delay(250)
+  assert.ok(await whoami())
+  assert.deepEqual([asked(upstream, '/v1/silicons/login'), asked(upstream, '/v1/oauth/token')], [2, 5])
+  // If that is refused too, it ends there.
+  upstream.loginRefused = true
+  await delay(250)
+  assert.equal(await whoami(), false)
+  assert.deepEqual([asked(upstream, '/v1/silicons/login'), asked(upstream, '/v1/oauth/token')], [3, 6])
+  upstream.loginRefused = false
+  upstream.refreshStatus = undefined
+  upstream.life = 1800
+  assert.ok(await whoami())
+  // The ticket for the CLI hands over the newest tokens, and Core doesn't use them any more.
+  const { slt } = JSON.parse((await call('silicon_slt')).content[0].text)
+  assert.ok((await (await request('/login', slt)).json()).refresh_token)
+  assert.equal(asked(upstream, '/v1/silicons/login'), 4)
+  assert.doesNotMatch(lines.join(), /refresh_secret|access_/)
+  assert.equal((await stored()).length, 0)
 })
 
 test('Ting ownership, pagination and untrusted input', async t => {

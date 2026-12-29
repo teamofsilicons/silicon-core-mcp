@@ -121,7 +121,7 @@ Events are live, may repeat or arrive out of order, and have no replay cursor. A
 This is one Node.js process with no build step. Agents' hosts call it. It calls Silicon Accounts to check who is asking, and Ting to read notifications.
 
 1. `server.js` receives each request. It refuses unknown `Host` and `Origin` values and any query string, then routes by path.
-2. For `/mcp`, `src/silicon.js` signs in to Accounts with the Silicon's ID and STK, and checks the identity again on every request. Sign-ins are cached in memory only.
+2. For `/mcp`, `src/silicon.js` signs in to Accounts with the Silicon's ID and STK, and remembers for at most 3 minutes that Accounts confirmed the identity. So after a new STK or a sign-out, reads and polls stop within 3 minutes. App tokens and `POST /login` always ask Accounts. Before the access token ends, the next request refreshes it. If Accounts refuses that, the service signs in again once. Access and refresh tokens are kept in memory only, except inside an unused login ticket, which is encrypted.
 3. `src/mcp.js` answers the MCP call. It defines the five tools and the guide resource, and supports both the older and the newer MCP handshake.
 4. For event subscriptions, `src/events.js` opens one Ting WebSocket per Silicon, filters what arrives and delivers it to the host's webhook or open stream.
 5. `src/store.js` saves webhook subscriptions and one-use login tickets in Postgres, encrypted, so they survive a restart. While the service runs, it reads subscriptions from memory. Every change goes to Postgres first, and one that Postgres refuses does not count.
